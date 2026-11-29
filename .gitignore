@@ -7,3 +7,7 @@ data/
 # Fichiers temporaires Python
 __pycache__/
 *.pyc
+
+spark/audit_*.py
+spark/read_rejects.py
+test-webhdfs.txt
