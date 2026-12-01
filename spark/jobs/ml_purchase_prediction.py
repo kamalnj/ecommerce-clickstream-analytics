@@ -1,90 +1,243 @@
-"""Job de Machine Learning - Early Purchase Prediction sur Apache Spark MLlib.
+"""Job de Machine Learning - Early Purchase Prediction (cfg10 + brand) sur Apache Spark MLlib.
 
-Ce job entraîne un modèle de classification binaire (Logistic Regression) pour prédire,
-dès la première interaction non-achat d'une session utilisateur, si la session aboutira
-à un achat (Purchase) ultérieur.
-
-Il consomme directement la couche Silver harmonisée (sans ré-exécuter de déduplication redondante),
-construit les 5 features, partitionne par utilisateur (80/20 train/test), équilibre les classes
-et exporte le modèle, les métriques tracées et les prédictions vers HDFS.
+Modèle retenu (Logistic Regression Spark MLlib) :
+  - Point de décision T0 : premier événement éligible (view ou cart) de la session.
+  - Cible (label) : 1.0 si un achat (purchase) survient ultérieurement (rn > 1) dans la session, 0.0 sinon.
+  - Features numériques (13) :
+      * Contexte immédiat : log1p(price), is_cart, known_category, known_brand
+      * Encodage cyclique : hour_sin, hour_cos
+      * Historique utilisateur (strictement sur sessions antérieures terminées avant T0) :
+          log1p(user_past_purchases), log1p(user_past_carts), log1p(user_past_events),
+          is_returning_user, log_seconds_since_last_event (0.0 si nouvel utilisateur),
+          user_past_purchase_rate, user_past_cart_rate
+  - Features catégorielles (3, ajustées strictement sur Train) :
+      * cat_l1, cat_l2 (niveaux 1 et 2 de category_code, 'unknown' si absent)
+      * brand_grouped (Top-50 marques sur Train, 'unknown' si null/vide, 'other' sinon)
+  - Hyperparamètres LogisticRegression :
+      * regParam=0.001, elasticNetParam=0.0 (L2), maxIter=50, sans pondération (probabilités calibrées)
+      * Seuil opérationnel par défaut : 0.075
 """
 import argparse
+import math
+import time
 from datetime import datetime, timezone
 
-from pyspark.sql import SparkSession, Window
-from pyspark.sql import functions as F
 from pyspark.ml import Pipeline
-from pyspark.ml.feature import VectorAssembler, StandardScaler
 from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
+from pyspark.ml.feature import OneHotEncoder, StandardScaler, StringIndexer, VectorAssembler
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql.types import DoubleType
 
-FEATURES = ["price", "hour", "is_cart", "known_category", "known_brand"]
+NUMERIC_FEATURES = [
+    "price",
+    "is_cart",
+    "known_category",
+    "known_brand",
+    "hour_sin",
+    "hour_cos",
+    "user_past_purchases",
+    "user_past_carts",
+    "user_past_events",
+    "is_returning_user",
+    "log_seconds_since_last_event",
+    "user_past_purchase_rate",
+    "user_past_cart_rate",
+]
+
+CATEGORICAL_FEATURES = ["cat_l1", "cat_l2", "brand_grouped"]
+
+
+def _div(a, b):
+    return float(a / b) if b else 0.0
 
 
 def build_ml_examples(events_df):
-    """Extrait un exemple d'apprentissage par session éligible.
+    """Extrait un exemple d'apprentissage par session éligible avec historique anti-leakage.
 
-    Règles métier :
+    Garanties temporelles :
     - Ordonnancement strict dans chaque session par (event_time, kafka_partition, kafka_offset).
-    - Exemple pris au premier événement (rn = 1) si et seulement si event_type IN ('view', 'cart').
-    - Si le premier événement est un achat (purchase), la session est exclue.
-    - Le label = 1.0 si au moins un achat survient après le premier événement (rn > 1), 0.0 sinon.
+    - Exclusion des sessions commençant directement par un achat (purchase).
+    - Exclusion intégrale de la session courante et des sessions chevauchées non terminées avant T0.
     """
-    # Ordonnancement chronologique précis au sein de chaque session
-    w = Window.partitionBy("user_id", "user_session").orderBy(
+    w_session = Window.partitionBy("user_id", "user_session").orderBy(
         "event_time", "kafka_partition", "kafka_offset"
     )
-    ranked = events_df.withColumn("rn", F.row_number().over(w))
+    ranked_session = events_df.withColumn("rn", F.row_number().over(w_session))
 
-    # Cible : présence d'un achat après le premier événement
-    labels = ranked.groupBy("user_id", "user_session").agg(
+    labels = ranked_session.groupBy("user_id", "user_session").agg(
         F.max(
             F.when((F.col("rn") > 1) & (F.col("event_type") == "purchase"), 1.0).otherwise(0.0)
         ).alias("label")
     )
 
-    # Filtrer uniquement sur le 1er événement éligible (view ou cart)
-    first_events = ranked.filter(
-        (F.col("rn") == 1) & F.col("event_type").isin("view", "cart")
+    first_events = (
+        ranked_session.filter((F.col("rn") == 1) & F.col("event_type").isin("view", "cart"))
+        .withColumn("_cat_parts", F.split(F.col("category_code"), r"\."))
+        .withColumn(
+            "cat_l1",
+            F.when(
+                F.col("category_code").isNull() | (F.trim(F.col("category_code")) == ""),
+                F.lit("unknown"),
+            ).otherwise(F.coalesce(F.col("_cat_parts").getItem(0), F.lit("unknown"))),
+        )
+        .withColumn(
+            "cat_l2",
+            F.when(
+                F.col("category_code").isNull() | (F.trim(F.col("category_code")) == ""),
+                F.lit("unknown"),
+            ).otherwise(F.coalesce(F.col("_cat_parts").getItem(1), F.lit("unknown"))),
+        )
+        .withColumn(
+            "brand_clean",
+            F.when(
+                F.col("brand").isNull() | (F.trim(F.col("brand")) == ""),
+                F.lit("unknown"),
+            ).otherwise(F.lower(F.trim(F.col("brand")))),
+        )
+        .select(
+            "user_id",
+            "user_session",
+            F.col("event_time").alias("t0_time"),
+            "price",
+            (F.col("event_type") == "cart").cast("double").alias("is_cart"),
+            F.col("category_code").isNotNull().cast("double").alias("known_category"),
+            F.col("brand").isNotNull().cast("double").alias("known_brand"),
+            F.hour("event_time").cast("double").alias("hour_raw"),
+            "cat_l1",
+            "cat_l2",
+            "brand_clean",
+        )
+        .join(labels, on=["user_id", "user_session"], how="inner")
     )
 
+    # Agrégation des sessions par utilisateur pour isoler uniquement les sessions terminées avant T0
+    session_summaries = events_df.groupBy("user_id", "user_session").agg(
+        F.max("event_time").alias("session_end"),
+        F.sum(F.when(F.col("event_type") == "purchase", 1).otherwise(0)).alias("session_purchases"),
+        F.sum(F.when(F.col("event_type") == "cart", 1).otherwise(0)).alias("session_carts"),
+        F.count("*").alias("session_events"),
+    )
+
+    hist_sessions = session_summaries.select(
+        F.col("user_id").alias("h_user_id"),
+        F.col("user_session").alias("h_session_id"),
+        F.col("session_end").alias("h_session_end"),
+        F.col("session_purchases").alias("h_purchases"),
+        F.col("session_carts").alias("h_carts"),
+        F.col("session_events").alias("h_events"),
+    )
+
+    join_cond = (
+        (first_events["user_id"] == hist_sessions["h_user_id"])
+        & (first_events["user_session"] != hist_sessions["h_session_id"])
+        & (hist_sessions["h_session_end"] < first_events["t0_time"])
+    )
+
+    user_history = (
+        first_events.join(hist_sessions, on=join_cond, how="left")
+        .groupBy("user_id", "user_session")
+        .agg(
+            F.coalesce(F.sum("h_purchases"), F.lit(0)).cast("double").alias("raw_past_purchases"),
+            F.coalesce(F.sum("h_carts"), F.lit(0)).cast("double").alias("raw_past_carts"),
+            F.coalesce(F.sum("h_events"), F.lit(0)).cast("double").alias("raw_past_events"),
+            F.max("h_session_end").alias("last_completed_session_end"),
+        )
+    )
+
+    two_pi = 2.0 * math.pi
+
     examples = (
-        first_events.join(labels, on=["user_id", "user_session"], how="inner")
+        first_events.join(user_history, on=["user_id", "user_session"], how="inner")
+        .withColumn("price", F.log1p(F.greatest(F.col("price"), F.lit(0.0))))
+        .withColumn("hour_sin", F.sin(F.col("hour_raw") * (two_pi / 24.0)).cast("double"))
+        .withColumn("hour_cos", F.cos(F.col("hour_raw") * (two_pi / 24.0)).cast("double"))
+        .withColumn(
+            "is_returning_user",
+            F.when(F.col("raw_past_events") > 0.0, 1.0).otherwise(0.0),
+        )
+        .withColumn(
+            "log_seconds_since_last_event",
+            F.when(
+                F.col("last_completed_session_end").isNotNull(),
+                F.log1p(
+                    F.greatest(
+                        (F.unix_timestamp("t0_time") - F.unix_timestamp("last_completed_session_end")).cast("double"),
+                        F.lit(0.0),
+                    )
+                ),
+            ).otherwise(F.lit(0.0)),
+        )
+        .withColumn(
+            "user_past_purchase_rate",
+            F.when(
+                F.col("raw_past_events") > 0.0,
+                F.col("raw_past_purchases") / F.col("raw_past_events"),
+            ).otherwise(F.lit(0.0)),
+        )
+        .withColumn(
+            "user_past_cart_rate",
+            F.when(
+                F.col("raw_past_events") > 0.0,
+                F.col("raw_past_carts") / F.col("raw_past_events"),
+            ).otherwise(F.lit(0.0)),
+        )
+        .withColumn("user_past_purchases", F.log1p(F.greatest(F.col("raw_past_purchases"), F.lit(0.0))))
+        .withColumn("user_past_carts", F.log1p(F.greatest(F.col("raw_past_carts"), F.lit(0.0))))
+        .withColumn("user_past_events", F.log1p(F.greatest(F.col("raw_past_events"), F.lit(0.0))))
         .select(
             "user_id",
             "user_session",
             "label",
-            "price",
-            F.hour("event_time").cast("double").alias("hour"),
-            (F.col("event_type") == "cart").cast("double").alias("is_cart"),
-            F.col("category_code").isNotNull().cast("double").alias("known_category"),
-            F.col("brand").isNotNull().cast("double").alias("known_brand"),
+            *NUMERIC_FEATURES,
+            "cat_l1",
+            "cat_l2",
+            "brand_clean",
         )
     )
     return examples
 
 
 def split_train_test_by_user(df, train_ratio=0.8):
-    """Sépare les données en train et test de façon déterministe au niveau user_id.
-
-    Garantit zéro fuite de données inter-utilisateurs (aucun user_id partagé entre train et test).
-    """
+    """Sépare les données en train et test de façon déterministe au niveau user_id (zéro fuite)."""
     threshold = int(train_ratio * 10)
     bucket = F.pmod(F.xxhash64("user_id"), F.lit(10))
-    train_df = df.filter(bucket < threshold)
-    test_df = df.filter(bucket >= threshold)
-    return train_df, test_df
+    return df.filter(bucket < threshold), df.filter(bucket >= threshold)
 
 
-def train_logistic_regression(train_df, test_df, model_version="v1.0", input_path=""):
-    """Entraîne le modèle LogisticRegression avec StandardScaler et pondération des classes.
+def fit_top_n_brands_on_train(train_df, test_df, top_n=50):
+    """Sélectionne les Top-N marques les plus fréquentes STRICTEMENT sur Train."""
+    top_rows = (
+        train_df.filter(F.col("brand_clean") != "unknown")
+        .groupBy("brand_clean")
+        .count()
+        .orderBy(F.desc("count"), F.asc("brand_clean"))
+        .limit(int(top_n))
+        .collect()
+    )
+    top_brands = [r["brand_clean"] for r in top_rows]
 
-    Retourne :
-      - fitted_model : PipelineModel entraîné
-      - metrics_df : DataFrame (1 ligne) avec traçabilité et scores d'évaluation
-      - predictions_df : DataFrame des prédictions sur le test set
-    """
-    # 1. Comptage des classes pour le pondérateur de coût
+    def _map_brand(df):
+        return df.withColumn(
+            "brand_grouped",
+            F.when(F.col("brand_clean") == "unknown", F.lit("unknown"))
+            .when(F.col("brand_clean").isin(top_brands), F.col("brand_clean"))
+            .otherwise(F.lit("other")),
+        )
+
+    return _map_brand(train_df), _map_brand(test_df), top_brands
+
+
+def train_logistic_regression(
+    train_df,
+    test_df,
+    model_version="v3.0-cfg10-brand",
+    input_path="",
+    threshold=0.075,
+    top_n_brands=50,
+):
+    """Entraîne le modèle LogisticRegression (cfg10 + brand) sans pondération et évalue sur test."""
     train_counts = {
         float(r["label"]): r["count"]
         for r in train_df.groupBy("label").count().collect()
@@ -99,37 +252,50 @@ def train_logistic_regression(train_df, test_df, model_version="v1.0", input_pat
             f"Les deux classes (0.0 et 1.0) doivent être présentes dans train ({train_counts}) et test ({test_counts})."
         )
 
-    n_train = sum(train_counts.values())
-    n_test = sum(test_counts.values())
+    train_b, test_b, top_brands = fit_top_n_brands_on_train(train_df, test_df, top_n=top_n_brands)
 
-    # Équilibrage des classes (poids inversement proportionnel à la fréquence)
-    weighted_train = train_df.withColumn(
-        "weight",
-        F.when(F.col("label") == 1.0, n_train / (2.0 * train_counts[1.0]))
-        .otherwise(n_train / (2.0 * train_counts[0.0])),
+    num_assembler = VectorAssembler(inputCols=NUMERIC_FEATURES, outputCol="num_features_raw")
+    num_scaler = StandardScaler(
+        inputCol="num_features_raw", outputCol="num_features_scaled", withStd=True, withMean=False
     )
-
-    # 2. Pipeline Spark MLlib
-    assembler = VectorAssembler(inputCols=FEATURES, outputCol="features_raw")
-    scaler = StandardScaler(
-        inputCol="features_raw", outputCol="features", withStd=True, withMean=False
+    cat_indexer = StringIndexer(
+        inputCols=CATEGORICAL_FEATURES,
+        outputCols=[f"{c}_idx" for c in CATEGORICAL_FEATURES],
+        handleInvalid="keep",
+    )
+    cat_encoder = OneHotEncoder(
+        inputCols=[f"{c}_idx" for c in CATEGORICAL_FEATURES],
+        outputCols=[f"{c}_ohe" for c in CATEGORICAL_FEATURES],
+        handleInvalid="keep",
+    )
+    final_assembler = VectorAssembler(
+        inputCols=["num_features_scaled"] + [f"{c}_ohe" for c in CATEGORICAL_FEATURES],
+        outputCol="features",
     )
     lr = LogisticRegression(
         featuresCol="features",
         labelCol="label",
-        weightCol="weight",
         maxIter=50,
-        regParam=0.01,
+        regParam=0.001,
+        elasticNetParam=0.0,
+        threshold=float(threshold),
     )
-    pipeline = Pipeline(stages=[assembler, scaler, lr])
+    pipeline = Pipeline(
+        stages=[num_assembler, num_scaler, cat_indexer, cat_encoder, final_assembler, lr]
+    )
 
-    print("Entraînement du modèle LogisticRegression...", flush=True)
-    fitted_model = pipeline.fit(weighted_train)
+    print("Entraînement du modèle LogisticRegression (cfg10 + brand)...", flush=True)
+    t_start = time.time()
+    fitted_model = pipeline.fit(train_b)
+    training_time_sec = round(time.time() - t_start, 2)
 
     print("Évaluation sur le jeu de test...", flush=True)
-    predictions = fitted_model.transform(test_df).cache()
+    predictions = fitted_model.transform(test_b).cache()
 
-    # 3. Matrice de confusion et métriques
+    n_train = sum(train_counts.values())
+    n_test = sum(test_counts.values())
+    num_features = int(predictions.select("features").first()["features"].size)
+
     cm = {
         (float(r["label"]), float(r["prediction"])): r["count"]
         for r in predictions.groupBy("label", "prediction").count().collect()
@@ -139,22 +305,34 @@ def train_logistic_regression(train_df, test_df, model_version="v1.0", input_pat
     fn = cm.get((1.0, 0.0), 0)
     tp = cm.get((1.0, 1.0), 0)
 
-    div = lambda a, b: float(a / b) if b else 0.0
-    precision = div(tp, tp + fp)
-    recall = div(tp, tp + fn)
-    f1 = div(2.0 * precision * recall, precision + recall)
-    accuracy = div(tp + tn, tp + tn + fp + fn)
+    precision = _div(tp, tp + fp)
+    recall = _div(tp, tp + fn)
+    f1 = _div(2.0 * precision * recall, precision + recall)
+    accuracy = _div(tp + tn, n_test)
+    base_rate = _div(test_counts[1.0], n_test)
+    lift = _div(precision, base_rate)
 
     eval_roc = BinaryClassificationEvaluator(metricName="areaUnderROC").evaluate(predictions)
     eval_pr = BinaryClassificationEvaluator(metricName="areaUnderPR").evaluate(predictions)
 
-    spark = train_df.sparkSession
-    training_timestamp = datetime.now(timezone.utc).isoformat()
+    get_p1 = F.udf(lambda v: float(v[1]) if v is not None else 0.0, DoubleType())
+    brier_row = (
+        predictions.withColumn("p1", get_p1(F.col("probability")))
+        .agg(
+            F.avg(F.pow(F.col("p1") - F.col("label"), 2)).alias("brier_score"),
+            F.avg("p1").alias("mean_pred_prob"),
+        )
+        .collect()[0]
+    )
 
+    spark = train_df.sparkSession
     metrics_record = {
         "model_version": model_version,
-        "training_date": training_timestamp,
+        "training_date": datetime.now(timezone.utc).isoformat(),
         "input_path": input_path,
+        "num_features": int(num_features),
+        "top_n_brands": int(len(top_brands)),
+        "threshold": float(threshold),
         "train_size": int(n_train),
         "test_size": int(n_test),
         "test_positives": int(test_counts[1.0]),
@@ -166,10 +344,14 @@ def train_logistic_regression(train_df, test_df, model_version="v1.0", input_pat
         "precision_purchase": float(precision),
         "recall_purchase": float(recall),
         "f1_purchase": float(f1),
-        "baseline_accuracy": div(test_counts[0.0], n_test),
-        "baseline_pr_auc": div(test_counts[1.0], n_test),
+        "lift": float(lift),
         "roc_auc": float(eval_roc),
         "pr_auc": float(eval_pr),
+        "brier_score": float(brier_row["brier_score"] or 0.0),
+        "mean_pred_prob": float(brier_row["mean_pred_prob"] or 0.0),
+        "baseline_accuracy": _div(test_counts[0.0], n_test),
+        "baseline_pr_auc": float(base_rate),
+        "training_time_sec": float(training_time_sec),
     }
 
     metrics_df = spark.createDataFrame([metrics_record])
@@ -179,7 +361,13 @@ def train_logistic_regression(train_df, test_df, model_version="v1.0", input_pat
     return fitted_model, metrics_df, predictions_out
 
 
-def run_pipeline(input_path, output_root, model_version="v1.0"):
+def run_pipeline(
+    input_path,
+    output_root,
+    model_version="v3.0-cfg10-brand",
+    threshold=0.075,
+    top_n_brands=50,
+):
     """Exécute l'intégralité du pipeline ML et sauvegarde les artefacts."""
     spark = (
         SparkSession.builder.appName("ML-EarlyPurchasePrediction")
@@ -198,7 +386,7 @@ def run_pipeline(input_path, output_root, model_version="v1.0"):
         print(f"Chargement des événements depuis : {input_path}", flush=True)
         silver_df = spark.read.parquet(input_path)
 
-        print("Construction des exemples d'apprentissage (early prediction)...", flush=True)
+        print("Construction des exemples d'apprentissage (cfg10 + brand)...", flush=True)
         examples = build_ml_examples(silver_df).cache()
 
         total_examples = examples.count()
@@ -212,7 +400,12 @@ def run_pipeline(input_path, output_root, model_version="v1.0"):
         print(f"Taille Train : {train_df.count()} | Taille Test : {test_df.count()}", flush=True)
 
         model, metrics_df, predictions_df = train_logistic_regression(
-            train_df, test_df, model_version=model_version, input_path=input_path
+            train_df,
+            test_df,
+            model_version=model_version,
+            input_path=input_path,
+            threshold=threshold,
+            top_n_brands=top_n_brands,
         )
 
         print(f"Sauvegarde du modèle ML Pipeline dans : {model_path}", flush=True)
@@ -234,7 +427,7 @@ def run_pipeline(input_path, output_root, model_version="v1.0"):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Phase E - Early Purchase Prediction sur Apache Spark MLlib"
+        description="Early Purchase Prediction (cfg10 + brand) sur Apache Spark MLlib"
     )
     parser.add_argument(
         "--input",
@@ -248,12 +441,30 @@ def main():
     )
     parser.add_argument(
         "--model-version",
-        default="v1.0",
+        default="v3.0-cfg10-brand",
         help="Identifiant de version du modèle (traçabilité)",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.075,
+        help="Seuil opérationnel de décision (défaut: 0.075)",
+    )
+    parser.add_argument(
+        "--top-n-brands",
+        type=int,
+        default=50,
+        help="Nombre de marques principales conservées sur Train (défaut: 50)",
     )
     args = parser.parse_args()
 
-    run_pipeline(args.input, args.output_root, args.model_version)
+    run_pipeline(
+        args.input,
+        args.output_root,
+        model_version=args.model_version,
+        threshold=args.threshold,
+        top_n_brands=args.top_n_brands,
+    )
 
 
 if __name__ == "__main__":
