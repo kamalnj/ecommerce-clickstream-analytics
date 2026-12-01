@@ -12,6 +12,7 @@ sys.path.insert(
 
 from bronze_to_silver import (
     deduplicate_events,
+    deduplicate_business_events,
     transform_events,
     validate_events,
 )
@@ -162,6 +163,36 @@ class TestBronzeToSilver(unittest.TestCase):
         )
 
         self.assertEqual(negative.count(), 1)
+
+    def test_deduplicate_business_events_traces_duplicate_in_rejects(self):
+        # Création de 2 événements valides avec exactement les mêmes 9 attributs métier
+        # mais des offsets Kafka différents (offset 100 et 105)
+        df_base = validate_events(transform_events(self.create_events()))
+        valid_row = df_base.filter(df_base["kafka_offset"] == 100)
+
+        # Création d'un doublon avec offset différent
+        from pyspark.sql import functions as F
+        dup_row = valid_row.withColumn("kafka_offset", F.lit(105))
+
+        df_with_business_dup = valid_row.unionByName(dup_row)
+
+        res = deduplicate_business_events(df_with_business_dup)
+
+        # Le premier événement (offset 100) doit rester valide
+        kept = res.filter(res["kafka_offset"] == 100).first()
+        self.assertEqual(kept["rejection_reason"], "")
+
+        # Le second événement (offset 105) doit être rejeté avec le motif explicite
+        rejected = res.filter(res["kafka_offset"] == 105).first()
+        self.assertEqual(rejected["rejection_reason"], "duplicate_business_event")
+
+    def test_deduplicate_business_events_preserves_existing_rejections(self):
+        # Vérifie que les rejets existants (ex: invalid_event_type) ne sont pas écrasés
+        df_base = validate_events(transform_events(self.create_events()))
+        res = deduplicate_business_events(df_base)
+
+        invalid = res.filter(res.rejection_reason.contains("invalid_event_type"))
+        self.assertEqual(invalid.count(), 1)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import argparse
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     StructType,
@@ -218,9 +218,45 @@ def validate_events(df):
     )
 
 
+def deduplicate_business_events(df):
+    """
+    Identifie les doublons métier parmi les événements valides et leur attribue
+    le motif de rejet 'duplicate_business_event'.
+    Seul le premier événement selon l'ordre déterministe
+    (kafka_topic, kafka_partition, kafka_offset) est conservé dans Silver.
+    """
+    business_cols = [
+        "event_time", "event_type", "product_id", "category_id",
+        "category_code", "brand", "price", "user_id", "user_session"
+    ]
+
+    w = (
+        Window.partitionBy(*business_cols)
+        .orderBy("kafka_topic", "kafka_partition", "kafka_offset")
+    )
+
+    df_valid = df.filter(F.col("rejection_reason") == "")
+    df_invalid = df.filter(F.col("rejection_reason") != "")
+
+    df_valid_ranked = df_valid.withColumn("_rank", F.row_number().over(w))
+
+    df_valid_updated = df_valid_ranked.withColumn(
+        "rejection_reason",
+        F.when(F.col("_rank") == 1, F.lit("")).otherwise(F.lit("duplicate_business_event"))
+    ).drop("_rank")
+
+    return df_valid_updated.unionByName(df_invalid)
+
 
 def write_outputs(df, silver_path, rejects_path):
-    """Sépare les événements valides et invalides, puis écrit Parquet."""
+    """Sépare les événements valides et invalides, puis écrit Parquet.
+
+    On met en cache le DataFrame source pour éviter de recalculer le pipeline
+    complet (Window + coalesce) deux fois : une fois pour Silver, une fois pour Rejects.
+    """
+    # Mise en cache du DataFrame source avant la double lecture
+    df.cache()
+
     valid_events = df.filter(F.col("rejection_reason") == "")
     rejected_events = df.filter(F.col("rejection_reason") != "")
 
@@ -236,6 +272,9 @@ def write_outputs(df, silver_path, rejects_path):
     print("Écriture des événements Rejects...", flush=True)
     rejects_events.write.mode("errorifexists").parquet(rejects_path)
     print("Écriture Rejects terminée.", flush=True)
+
+    # Libération du cache après les deux écritures
+    df.unpersist()
 
 
 def main():
@@ -286,18 +325,20 @@ def main():
 
         # 4. Validation
         print("Validation des événements...", flush=True)
-        validated_df = validate_events(transformed_df).persist()
+        validated_df = validate_events(transformed_df)
 
-        # 5. Écriture des résultats finaux
+        # 5. Déduplication métier (Option 2 : traçabilité dans Rejects)
+        print("Déduplication métier des événements...", flush=True)
+        silver_ready_df = deduplicate_business_events(validated_df)
+
+        # 6. Écriture des résultats finaux
         print("Écriture des résultats Silver et Rejects...", flush=True)
 
         write_outputs(
-            validated_df,
+            silver_ready_df,
             args.silver_output,
             args.rejects_output
         )
-
-        validated_df.unpersist()
 
         print("Traitement Bronze vers Silver terminé.", flush=True)
 
