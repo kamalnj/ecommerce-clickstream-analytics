@@ -11,3 +11,11 @@ __pycache__/
 spark/audit_*.py
 spark/read_rejects.py
 test-webhdfs.txt
+
+# Airflow and Superset local artifacts
+/airflow/logs/
+/airflow/Dockerfile.txt
+/airflow/dags/retry_test.py
+/spark/jobs/bronze_to_silver_debug.py
+/superset/.env.local
+*.bak

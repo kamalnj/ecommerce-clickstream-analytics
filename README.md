@@ -608,3 +608,461 @@ Perspectives :
 L'architecture actuelle constitue une base de traitement distribuée et analytique permettant d'explorer les événements e-commerce, de construire des indicateurs métier et d'expérimenter des analyses avancées.
 
 ---
+
+---
+
+# Partie 4 - Orchestration Airflow et Dashboard Superset
+
+**Responsable : WALID EL AOUAD**
+
+## 1. Objectifs
+
+- Automatiser le traitement quotidien des donnees de la veille.
+- Orchestrer les traitements Spark, Hudi et MLlib.
+- Controler les dependances et les erreurs.
+- Exporter automatiquement les indicateurs Gold vers PostgreSQL.
+- Visualiser les indicateurs dans Apache Superset.
+- Permettre la selection dynamique de la date d'ingestion.
+
+## 2. Architecture
+
+```text
+Kafka
+  |
+  v
+HDFS Bronze
+  |
+  v
+Apache Airflow
+  |
+  +--> Spark Silver
+  +--> Spark Rejects
+  +--> Gold Core Hudi
+  +--> Gold Analytics Hudi
+  +--> Spark MLlib
+  +--> Validation des resultats
+  +--> Export JDBC vers PostgreSQL
+                |
+                v
+         Apache Superset
+```
+
+## 3. Technologies
+
+| Technologie | Version |
+|---|---|
+| Apache Airflow | 2.10.5 |
+| Airflow Executor | LocalExecutor |
+| Apache Spark | 3.5.1 |
+| Apache Hudi | 0.15.0 |
+| PostgreSQL | 17 |
+| Apache Superset | 6.0.0 |
+| PostgreSQL JDBC | 42.7.8 |
+
+## 4. Fichiers ajoutes
+
+```text
+airflow/
+  Dockerfile
+  dags/
+    clickstream_ingestion.py
+    clickstream_pipeline.py
+  scripts/
+    pipeline_utils.py
+
+spark/jobs/
+  silver_only.py
+  rejects_only.py
+  export_gold_to_postgres.py
+
+superset/
+  Dockerfile
+  init-db.sh
+  superset_config.py
+  exports/
+    clickstream_dashboard.zip
+
+docker-compose.airflow.yml
+docker-compose.spark.yml
+docker-compose.superset.yml
+```
+
+Les scripts Spark Silver et Rejects separes permettent
+de contourner un blocage observe pendant les tests,
+sans modifier le traitement original de l'equipe.
+
+## 5. Orchestration Airflow
+
+Le DAG principal est `clickstream_pipeline`.
+
+Il est planifie chaque jour a minuit UTC avec
+l'expression cron `0 0 * * *`.
+
+Par defaut, il traite la partition Bronze de la veille.
+
+Une date specifique peut etre fournie via le parametre
+`process_date`.
+
+### Dependances des taches
+
+| Ordre | Tache |
+|---|---|
+| 1 | check_environment |
+| 2 | check_infrastructure |
+| 3 | check_bronze_availability |
+| 4 | validate_bronze |
+| 5 | verify_bronze_fingerprint |
+| 6 | spark_silver |
+| 7 | spark_rejects |
+| 8 | validate_silver_rejects |
+| 9 | gold_core |
+| 10 | gold_analytics |
+| 11 | ml_training |
+| 12 | verify_final_bronze_fingerprint |
+| 13 | validate_outputs |
+| 14 | export_gold_to_postgres |
+
+### Gestion des erreurs
+
+- Verification de Kafka et HDFS avant traitement.
+- Retries sur les controles techniques.
+- Execution sequentielle des traitements.
+- Timeouts pour les jobs Spark.
+- Nettoyage des conteneurs Spark temporaires.
+- Verification des sorties deja disponibles.
+- Blocage des sorties incompletes.
+- Controle de l'empreinte des fichiers Bronze.
+- Saut du traitement si la partition Bronze est absente.
+
+## 6. Ingestion controlee
+
+Le DAG `clickstream_ingestion` permet une ingestion
+manuelle par lots.
+
+Il utilise un registre HDFS pour suivre :
+
+- Le curseur dans le fichier CSV source.
+- Les empreintes SHA-256.
+- Les offsets Kafka.
+- Le statut des lots.
+- Le verrou d'ingestion.
+- Le nombre d'evenements stockes dans Bronze.
+
+Le registre historique est conserve automatiquement.
+Une installation vierge initialise le curseur a zero.
+Les donnees historiques sans registre bloquent l'initialisation automatique.
+
+Ne pas relancer aveuglement un lot incomplet.
+
+Ce mecanisme ne constitue pas une garantie exactly-once.
+
+## 7. Chemins HDFS
+
+```text
+/bronze/evenements_web/date=YYYY-MM-DD/
+/silver/airflow/date=YYYY-MM-DD/
+/rejects/airflow/date=YYYY-MM-DD/
+/gold/airflow/date=YYYY-MM-DD/core/
+/gold/airflow/date=YYYY-MM-DD/analytics/
+/ml/airflow/date=YYYY-MM-DD/
+/airflow_metadata/
+```
+
+Les sorties Airflow sont isolees des sorties originales
+du projet.
+
+La date d'ingestion est differente de la date metier
+des evenements historiques du dataset.
+
+## 8. Export PostgreSQL
+
+Le script `export_gold_to_postgres.py` exporte
+les quatre tables Gold Core :
+
+- daily_metrics
+- product_performance
+- category_performance
+- conversion_metrics
+
+L'export utilise Spark JDBC, des tables temporaires
+et une transaction PostgreSQL.
+
+Les donnees correspondant a la date d'ingestion
+sont remplacees sans supprimer les autres lots.
+
+Le mot de passe est transmis au job Spark par
+la variable `ANALYTICS_DB_PASSWORD`.
+
+## 9. Dashboard Superset
+
+Nom du dashboard : E-commerce Clickstream Analytics.
+
+Adresse locale : http://localhost:8088
+
+Le dashboard contient six graphiques :
+
+- Total Events.
+- Total Purchases.
+- Total Revenue.
+- Conversion Rate.
+- E-commerce Conversion Funnel.
+- Sales by Category - Top 10.
+
+Le filtre global `Ingestion Date` permet de choisir
+un seul lot et de mettre a jour les six graphiques.
+
+Le funnel utilise les sessions respectant les etapes
+View, Cart et Purchase.
+
+Total Revenue correspond a `purchase_value`, soit
+la somme des prix des evenements purchase, et non
+a un chiffre d'affaires comptable certifie.
+
+## 10. Resultats de validation
+
+Deux lots ont ete exportes et visualises.
+
+| Indicateur | 2026-12-10 | 2026-12-11 |
+|---|---:|---:|
+| Total Events | 19994 | 20000 |
+| Total Purchases | 258 | 304 |
+| Purchase Value | 70008.53 | 91892.22 |
+| Conversion Rate | 1.29 % | 1.60 % |
+
+### Test de reexport du lot 2026-12-11
+
+| Table | Avant | Apres |
+|---|---:|---:|
+| daily_metrics | 1 | 1 |
+| product_performance | 7070 | 7070 |
+| category_performance | 427 | 427 |
+| conversion_metrics | 1 | 1 |
+| Total | 7499 | 7499 |
+
+Le test a confirme la stabilite du nombre de lignes
+apres reexport.
+
+Aucune table temporaire stage_ ne restait apres
+la verification.
+
+Le DAG de 14 taches a ete execute avec succes
+et le changement de date a ete valide dans Superset.
+
+## 11. Supervision
+
+Airflow : http://localhost:8081
+
+Superset : http://localhost:8088
+
+HDFS NameNode : http://localhost:9870
+
+Les services Docker doivent rester disponibles
+pour permettre l'execution planifiee.
+
+### Execution manuelle sous PowerShell
+
+```powershell
+docker exec ecommerce-clickstream-analytics-airflow-scheduler-1 airflow dags trigger clickstream_pipeline --conf '{\"process_date\":\"2026-12-11\"}'
+```
+
+Adapter la date a une partition Bronze existante.
+
+### Verification PostgreSQL
+
+```sql
+SELECT ingestion_date,
+       total_events,
+       total_purchases,
+       purchase_value
+FROM daily_metrics
+ORDER BY ingestion_date;
+```
+
+## 12. Portabilite du Dashboard
+
+Le fichier d'export est disponible dans :
+
+`superset/exports/clickstream_dashboard.zip`
+
+Il contient un dashboard, six graphiques,
+trois datasets et une configuration de connexion.
+
+Le fichier ZIP a ete nettoye des mots de passe
+inclus dans les URI de connexion detectees.
+
+Lors de l'import, renseigner les identifiants
+PostgreSQL propres a l'environnement.
+
+L'import isole a ete valide avec 1 dashboard, 6 graphiques, 3 datasets et 1 database.
+
+## 13. Securite et limites
+
+- Les logs, caches, backups et fichiers locaux
+  contenant les secrets sont exclus de Git.
+- Les identifiants de demonstration sont reserves
+  a un environnement local.
+- L'acces au socket Docker necessite un environnement
+  de confiance.
+- Les analyses Gold et ML sont calculees par lot
+  d'ingestion, et non sur un historique global.
+- Un replay historique de 1000 evenements a precede
+  l'initialisation du registre d'ingestion.
+- Les resultats de lots differents ne doivent pas
+  etre additionnes sans controle des doublons.
+- Le modele ML reste experimental.
+- La configuration n'est pas destinee directement
+  a un environnement de production.
+- Ne pas utiliser docker compose down -v sur
+  un environnement contenant des donnees a conserver.
+
+## 14. Conclusion
+
+L'integration Airflow et Superset permet d'automatiser
+les traitements analytiques, de suivre les executions,
+d'exporter les indicateurs vers PostgreSQL et de
+visualiser les performances e-commerce.
+
+La validation fonctionnelle a ete realisee sur
+deux lots d'ingestion distincts.
+
+
+## 15. Installation et demarrage de la Partie 4
+
+### Prerequis
+
+- Windows PowerShell.
+- Docker Desktop et Docker Compose.
+- Git et Python 3.
+- Connexion Internet.
+- Espace disque et memoire suffisants.
+
+### Demarrage automatique
+
+Depuis la racine du projet, executer :
+
+    powershell -ExecutionPolicy Bypass -File .\start_analytics.ps1
+
+Le script prepare les variables locales, construit
+les images et initialise Kafka, HDFS, Airflow,
+PostgreSQL et Superset.
+
+Les secrets sont generes automatiquement lors de
+la premiere installation.
+
+Le fichier superset/.env.local existant est conserve.
+
+Le fichier superset/.env.example documente les huit
+variables necessaires.
+
+Ne jamais publier le fichier .env.local.
+
+### Interfaces locales
+
+| Service | Adresse |
+|---|---|
+| Airflow | http://localhost:8081 |
+| Superset | http://localhost:8088 |
+| HDFS NameNode | http://localhost:9870 |
+
+### Compte administrateur Superset
+
+Sur une installation neuve, executer :
+
+    docker exec -it clickstream-superset /app/.venv/bin/superset fab create-admin
+
+### Import du Dashboard
+
+Importer le fichier :
+
+    superset/exports/clickstream_dashboard.zip
+
+Configuration PostgreSQL :
+
+- Host : analytics-postgres
+- Port : 5432
+- Database : analytics
+- Username : analytics_user
+- Password : variable locale ANALYTICS_DB_PASSWORD
+
+### Execution du pipeline
+
+Activer le DAG clickstream_pipeline.
+
+Pour une nouvelle ingestion, activer et declencher
+manuellement clickstream_ingestion.
+
+Le DAG principal traite la partition Bronze
+de la veille selon le calendrier UTC.
+
+### Tests unitaires
+
+    python -m unittest discover -s airflow/tests -v
+
+## 16. Ameliorations finales
+
+- Registre Kafka portable.
+- Initialisation automatique sur environnement vierge.
+- Conservation du registre historique.
+- Protection contre les replays non controles.
+- Redemarrage automatique de Kafka.
+- Script PowerShell de demarrage.
+- Externalisation des mots de passe.
+- Generation automatique des secrets.
+- Initialisation PostgreSQL par init-db.sh.
+- Import du Dashboard sur une instance isolee.
+
+## 17. Validation finale
+
+Validation realisee le 12 decembre 2026.
+
+| Verification | Resultat |
+|---|---|
+| Tests unitaires du registre | 5/5 |
+| DAG Runs affiches | 9/9 success |
+| Dernier DAG Run | 14/14 taches |
+| Graphiques Superset | 6/6 |
+| Import isole du Dashboard | Reussi |
+| Initialisation PostgreSQL vierge | Reussie |
+| Authentification PostgreSQL | Reussie |
+| Validation Docker Compose | Exit code 0 |
+| Conservation des indicateurs | Validee |
+| Tables temporaires restantes | 0 |
+| Externalisation des secrets | Realisee |
+
+### Indicateurs valides
+
+| Indicateur | 2026-12-10 | 2026-12-11 |
+|---|---:|---:|
+| Total Events | 19994 | 20000 |
+| Total Purchases | 258 | 304 |
+| Purchase Value | 70008.53 | 91892.22 |
+| Conversion Rate | 1.29 % | 1.60 % |
+
+## 18. Limites et perspectives
+
+- Le demarrage complet sur un nouveau PC reste a tester.
+- La logique du registre vierge a ete testee
+  avec des tests unitaires simules.
+- La connexion aux donnees depuis le Dashboard
+  reimporte reste a valider.
+- Le traitement J-1 repose sur la date d'ingestion UTC.
+  Sa conformite exacte a la fiche IL-02 reste a confirmer.
+- Les analyses sont calculees par lot d'ingestion.
+- Le taux de conversion doit etre adapte si un lot
+  contient plusieurs dates metier.
+- Les scripts Silver et Rejects doivent rester
+  synchronises avec les regles de l'equipe.
+- Les mots de passe historiques sont externalises
+  mais ne sont pas automatiquement remplaces.
+- Le modele Machine Learning reste experimental.
+- Le projet est destine a une demonstration locale.
+
+## 19. Conclusion
+
+La Partie 4 assure l'orchestration quotidienne,
+la supervision des traitements Spark et Hudi,
+l'export transactionnel des indicateurs Gold
+vers PostgreSQL et leur visualisation dans Superset.
+
+La validation fonctionnelle a ete realisee avec
+succes sur deux lots d'ingestion.
