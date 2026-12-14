@@ -2,16 +2,28 @@
 
 **Responsable : EL BARKAOUI Akram — Projet Big Data IL-02**
 
+Cette partie concerne les analyses Spark SQL,
+le stockage des résultats Gold avec Apache Hudi
+et la prédiction d'achat avec MLlib.
+
+## Documentation et code source
+
+- [Dossier de la partie 3](spark/jobs/partie3_spark_mllib/)
+- [Documentation complète](spark/jobs/partie3_spark_mllib/README.md)
+- [Tests automatisés](spark/jobs/partie3_spark_mllib/tests/)
+- [Résultats de validation](spark/jobs/partie3_spark_mllib/validation_2026-11-27.md)
+
+
 Ce module transforme les événements Silver (Parquet) en indicateurs analytiques et en exemples de prédiction d'achat. Il s'intègre au pipeline collectif sans reprendre la responsabilité de l'ingestion Kafka ni du nettoyage Bronze → Silver.
 
 ## Organisation du code
 
 ```text
 spark/jobs/
-├── bronze_to_silver.py         # Nettoyage Silver (partie 2)
-├── silver_to_gold.py           # Agrégations communes, sortie Parquet historique
-├── gold_core_hudi.py           # Écriture des quatre tables Gold Core (collectif)
-└── partie3_spark_mllib/        # Partie 3 — Akram
+├── bronze_to_silver.py       
+├── silver_to_gold.py           
+├── gold_core_hudi.py          
+└── partie3_spark_mllib/        
     ├── __init__.py
     ├── README.md
     ├── gold_sessions_cohorts.py
