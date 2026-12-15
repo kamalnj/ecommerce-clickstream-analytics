@@ -1,0 +1,681 @@
+\documentclass[11pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\geometry{margin=2.2cm}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,columns=fullflexible,backgroundcolor=\color{gray!8}}
+\setlist[enumerate]{leftmargin=1.7em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+
+\title{Guide de préparation à l'oral\\Partie 1 -- Collecte, Python et Kafka}
+\author{Kamal Ennaji}
+\date{Décembre 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+
+\chapter{Objectif et limites de la Partie 1}
+
+\section{Résumé en une phrase}
+
+La Partie 1 lit un échantillon de clics e-commerce depuis un fichier CSV, transforme chaque ligne en message JSON, puis l'envoie dans un topic Apache Kafka afin que les composants suivants puissent le traiter.
+
+\section{Ce qui est et n'est pas dans cette partie}
+
+\textbf{Responsabilité de Kamal Ennaji :}
+\begin{itemize}
+\item démarrer la plateforme Kafka locale ;
+\item créer ou vérifier le topic \texttt{evenements\_web} ;
+\item lire le fichier CSV d'exemple ;
+\item produire les événements dans Kafka avec une clé de session ;
+\item vérifier les messages grâce aux accusés de réception et à Kafka UI.
+\end{itemize}
+
+La Partie 1 \textbf{n'écrit pas encore les données dans HDFS}. L'étape Kafka vers HDFS Bronze appartient au consommateur Spark Structured Streaming de la Partie 2. Kafka est donc le point d'arrivée de la Partie 1 et le point de départ de la suite.
+
+\section{Architecture de cette partie}
+
+\begin{lstlisting}
+parts/partie1-kafka/data/sample_200k.csv
+          |
+          v
+producer_flux.py (Python, pandas, confluent-kafka)
+          |
+          | messages JSON, key = user_session
+          v
+Kafka broker (Docker, port hote 9092)
+          |
+          +-- topic evenements_web (3 partitions)
+          |
+          +-- Kafka UI (navigateur, port 8080)
+\end{lstlisting}
+
+\section{Le résultat attendu}
+
+Pour la commande standard, le producteur est configuré pour lire jusqu'à 200000 lignes. Le résultat attendu est :
+
+\begin{lstlisting}
+Envoyes : 200000 | Confirmes : 200000 | Erreurs : 0
+\end{lstlisting}
+
+Les accents du terminal peuvent varier selon l'encodage Windows. L'important est que le nombre confirmé corresponde au nombre envoyé et qu'aucune erreur de livraison ne soit signalée.
+
+\chapter{Les données d'entrée}
+
+\section{Le fichier CSV}
+
+Le fichier fourni est \texttt{parts/partie1-kafka/data/sample\_200k.csv}. Il contient environ 200000 événements et n'est pas nécessairement l'intégralité du jeu de données original.
+
+Les colonnes sont :
+
+\begin{longtable}{p{0.25\linewidth}p{0.18\linewidth}p{0.48\linewidth}}
+\toprule
+\textbf{Colonne} & \textbf{Type logique} & \textbf{Rôle} \\
+\midrule
+\endhead
+\texttt{event\_time} & texte/date & moment de l'action, par exemple \texttt{2019-10-01 00:00:00 UTC} \\
+\texttt{event\_type} & texte & action : \texttt{view}, \texttt{cart} ou \texttt{purchase} \\
+\texttt{product\_id} & entier & identifiant du produit \\
+\texttt{category\_id} & entier ou texte numérique & identifiant de catégorie \\
+\texttt{category\_code} & texte nullable & chemin de catégorie, par exemple \texttt{electronics.smartphone} \\
+\texttt{brand} & texte nullable & marque du produit \\
+\texttt{price} & nombre décimal & prix associé à l'événement \\
+\texttt{user\_id} & entier & identifiant de l'utilisateur \\
+\texttt{user\_session} & texte & identifiant de session utilisé comme clé Kafka \\
+\bottomrule
+\end{longtable}
+
+Certaines colonnes peuvent être vides. Par exemple, la marque ou le code de catégorie peut être absent. Le producteur convertit les valeurs manquantes pandas en \texttt{None}, qui devient \texttt{null} en JSON.
+
+\section{Un événement avant et après sérialisation}
+
+Une ligne CSV ressemble à :
+
+\begin{lstlisting}
+2019-10-01 00:00:00 UTC,view,44600062,2103807459595387724,,shiseido,35.79,541312140,72d76fde-...
+\end{lstlisting}
+
+Le producteur construit un dictionnaire et l'encode en JSON. Le message envoyé a la forme conceptuelle suivante :
+
+\begin{lstlisting}
+{
+  "event_time": "2019-10-01 00:00:00 UTC",
+  "event_type": "view",
+  "product_id": 44600062,
+  "category_id": 2103807459595387724,
+  "category_code": null,
+  "brand": "shiseido",
+  "price": 35.79,
+  "user_id": 541312140,
+  "user_session": "72d76fde-..."
+}
+\end{lstlisting}
+
+Le JSON est ici une convention de sérialisation, pas un schéma Kafka imposé par le broker. Il n'y a pas de Schema Registry dans la configuration de la Partie 1.
+
+\chapter{Kafka et la configuration Docker}
+
+\section{Pourquoi Kafka ?}
+
+Kafka est un journal distribué de messages. Le producteur peut déposer des événements sans connaître le détail du traitement aval. Les consommateurs peuvent ensuite lire ces événements à leur propre rythme.
+
+Kafka apporte dans cette architecture :
+\begin{itemize}
+\item un découplage entre la production Python et le traitement Spark ;
+\item une mise en tampon lorsque le consommateur est plus lent ;
+\item une lecture parallèle grâce aux partitions ;
+\item une conservation des messages selon la configuration de rétention ;
+\item une position de lecture suivie par offset pour les consommateurs.
+\end{itemize}
+
+Kafka ne nettoie pas automatiquement les données et ne les écrit pas dans HDFS dans la Partie 1. Ces opérations relèvent des étapes ultérieures.
+
+\section{Services Kafka définis}
+
+\begin{longtable}{p{0.24\linewidth}p{0.67\linewidth}}
+\toprule
+\textbf{Service} & \textbf{Fonction} \\
+\midrule
+\endhead
+\texttt{kafka} & Broker Kafka. Il écoute sur le port hôte \texttt{9092} et sur le port interne Docker \texttt{19092}. Les données Kafka sont conservées dans le volume \texttt{kafka-data}. \\
+\texttt{kafka-init} & Attend que Kafka soit déclaré sain, puis crée \texttt{evenements\_web} s'il n'existe pas déjà. Il décrit ensuite le topic. \\
+\texttt{kafka-ui} & Interface web de consultation de Kafka sur \texttt{http://localhost:8080}. Elle se connecte au broker à l'adresse Docker \texttt{kafka:19092}. \\
+\texttt{producteur} & Conteneur ponctuel qui exécute \texttt{producer\_flux.py}. Il est activé avec le profil \texttt{producteur}. \\
+\bottomrule
+\end{longtable}
+
+\section{Réseau et adresses}
+
+Les noms d'hôtes changent selon l'endroit d'où le programme s'exécute :
+
+\begin{itemize}
+\item depuis Windows : \texttt{localhost:9092} ;
+\item depuis un conteneur du réseau Compose : \texttt{kafka:19092}.
+\end{itemize}
+
+Le producteur Compose définit \texttt{KAFKA\_BOOTSTRAP=kafka:19092}. C'est important : \texttt{localhost} à l'intérieur d'un conteneur désignerait ce conteneur lui-même et non le broker Kafka.
+
+\section{Le topic}
+
+Le topic \texttt{evenements\_web} est créé avec :
+
+\begin{itemize}
+\item trois partitions ;
+\item un facteur de réplication égal à un ;
+\item une création idempotente via \texttt{--create --if-not-exists}.
+\end{itemize}
+
+Trois partitions permettent à plusieurs tâches de lire en parallèle. Le facteur de réplication un signifie qu'il n'y a qu'une seule copie des données dans ce déploiement local : ce n'est pas une configuration hautement disponible.
+
+La configuration Kafka utilise le mode KRaft, où Kafka gère ses métadonnées sans ZooKeeper. Le broker joue à la fois le rôle de broker et de contrôleur dans cette installation à un seul nœud.
+
+\section{Clé, valeur, partition et offset}
+
+Chaque message contient :
+
+\begin{itemize}
+\item une \textbf{clé} égale à \texttt{user\_session} ;
+\item une \textbf{valeur} égale à l'événement JSON ;
+\item un \textbf{offset} attribué par Kafka dans la partition où le message a été écrit.
+\end{itemize}
+
+La clé permet au partitionneur Kafka d'orienter les événements d'une même session vers la même partition, ce qui facilite leur traitement ordonné par session. L'ordre est garanti dans une partition, pas globalement entre les trois partitions.
+
+\chapter{Explication du producteur Python}
+
+Le fichier principal est \texttt{producer\_flux.py}. Cette section suit son exécution dans l'ordre.
+
+\section{Imports}
+
+\begin{lstlisting}
+import argparse
+import os
+import json
+import time
+import pandas as pd
+from confluent_kafka import Producer
+\end{lstlisting}
+
+\begin{itemize}
+\item \texttt{argparse} lit les options passées en ligne de commande ;
+\item \texttt{os} lit les variables d'environnement ;
+\item \texttt{json} convertit un dictionnaire Python en chaîne JSON ;
+\item \texttt{time} contrôle le rythme d'émission ;
+\item \texttt{pandas} lit le CSV par blocs et traite les dates ;
+\item \texttt{confluent\_kafka.Producer} fournit le client producteur Kafka.
+\end{itemize}
+
+\section{Les arguments en ligne de commande}
+
+\begin{longtable}{p{0.26\linewidth}p{0.24\linewidth}p{0.41\linewidth}}
+\toprule
+\textbf{Argument} & \textbf{Défaut dans le code} & \textbf{Fonction} \\
+\midrule
+\endhead
+\texttt{--mode} & \texttt{fixe} & \texttt{fixe} impose un débit cible ; \texttt{rejeu} reprend les écarts temporels entre événements. \\
+\texttt{--debit} & 100 événements/s & Débit cible utilisé en mode fixe. \\
+\texttt{--vitesse} & 600 & Facteur d'accélération des intervalles historiques en mode rejeu. \\
+\texttt{--limite} & 1000 & Nombre maximal d'événements à envoyer. \\
+\texttt{--fichier} & \texttt{data/sample.csv} & Chemin du CSV à lire. \\
+\bottomrule
+\end{longtable}
+
+Ces valeurs par défaut ne sont pas toutes celles utilisées par Docker Compose. Compose passe explicitement un chemin, un mode, une vitesse et une limite de 200000 événements.
+
+\section{Initialisation du producteur}
+
+\begin{lstlisting}
+TOPIC = "evenements_web"
+producer = Producer({
+    "bootstrap.servers": os.environ.get(
+        "KAFKA_BOOTSTRAP", "localhost:9092"
+    )
+})
+\end{lstlisting}
+
+Le producteur utilise la variable \texttt{KAFKA\_BOOTSTRAP} si elle existe. Sinon, il essaie le broker local \texttt{localhost:9092}. Cette valeur de repli est utile pour exécuter le script directement depuis l'hôte ; dans le conteneur Compose, l'adresse interne est injectée.
+
+\section{Accusés de réception}
+
+\begin{lstlisting}
+def rapport(err, msg):
+    global confirmes, erreurs
+    if err is not None:
+        erreurs += 1
+    else:
+        confirmes += 1
+\end{lstlisting}
+
+La fonction est un callback de livraison asynchrone :
+
+\begin{itemize}
+\item si Kafka signale une erreur, le compteur \texttt{erreurs} augmente ;
+\item si la livraison réussit, le compteur \texttt{confirmes} augmente.
+\end{itemize}
+
+Les callbacks sont traités quand le client exécute \texttt{poll()} ou \texttt{flush()}. Le nom \texttt{rapport} pourrait être plus explicite, par exemple \texttt{on\_delivery}.
+
+\section{Lecture par blocs}
+
+\begin{lstlisting}
+for chunk in pd.read_csv(args.fichier, chunksize=10_000):
+\end{lstlisting}
+
+Le CSV est lu par blocs de 10000 lignes plutôt que d'être chargé entièrement dans un seul DataFrame. Cela limite la mémoire utilisée par la lecture. Le traitement convertit ensuite chaque bloc en dictionnaires Python avant de produire les messages.
+
+\section{Conversion des horodatages}
+
+\begin{lstlisting}
+secondes = (
+    pd.to_datetime(chunk["event_time"], utc=True)
+    - EPOCH
+).dt.total_seconds().tolist()
+\end{lstlisting}
+
+Le code convertit \texttt{event\_time} en date UTC puis calcule le nombre de secondes depuis le 1 janvier 1970 UTC. Cette valeur numérique sert uniquement à contrôler le rythme du mode \texttt{rejeu}. Elle n'est pas envoyée à la place du champ \texttt{event\_time} : la ligne JSON conserve sa date d'origine.
+
+Le calcul est fait avant le remplacement des valeurs manquantes parce que le champ de date doit pouvoir être interprété pour établir le rythme.
+
+\section{Valeurs manquantes}
+
+\begin{lstlisting}
+chunk = chunk.astype(object).where(chunk.notna(), None)
+\end{lstlisting}
+
+Pandas utilise ses propres valeurs manquantes, qui ne sont pas toutes directement sérialisables en JSON comme on le souhaite. Le code convertit le bloc en objets Python puis remplace les valeurs absentes par \texttt{None}. \texttt{json.dumps} sérialise ensuite \texttt{None} sous la forme JSON \texttt{null}.
+
+\section{Calcul de l'attente en mode fixe}
+
+\begin{lstlisting}
+attente = debut + envoyes / args.debit - time.time()
+\end{lstlisting}
+
+Le programme calcule l'instant où l'événement courant devrait partir :
+
+\[
+t_{\mathrm{cible}} = t_{\mathrm{debut}} +
+\frac{\mathrm{nombre\ d'evenements\ deja\ envoyes}}{\mathrm{debit\ cible}}
+\]
+
+Si l'exécution est en avance sur cet instant, le programme dort pendant le temps restant. Si elle est en retard, il n'attend pas et essaie de rattraper le rythme.
+
+\section{Calcul de l'attente en mode rejeu}
+
+\begin{lstlisting}
+if t0 is None:
+    t0 = s
+attente = debut + (s - t0) / args.vitesse - time.time()
+\end{lstlisting}
+
+\texttt{t0} est l'heure du premier événement du jeu. L'écart entre l'heure courante de la ligne et cette première heure est divisé par le facteur \texttt{vitesse}.
+
+Avec un facteur 600, une heure de temps historique est rejouée en environ six secondes. Ce mode conserve la forme des écarts temporels du jeu, mais l'exécution est accélérée.
+
+Si le traitement prend plus longtemps que l'instant cible, l'attente devient négative et aucun sommeil n'est effectué. Le producteur peut alors envoyer les messages suivants plus rapidement pour rattraper le retard.
+
+\section{Production du message}
+
+\begin{lstlisting}
+producer.produce(
+    TOPIC,
+    key=ligne["user_session"],
+    value=json.dumps(ligne),
+    on_delivery=rapport,
+)
+producer.poll(0)
+\end{lstlisting}
+
+\texttt{produce()} place le message dans la file locale du client et retourne sans attendre nécessairement l'accusé du broker. C'est pour cette raison qu'on parle d'envoi asynchrone.
+
+\texttt{poll(0)} ne fait pas une attente longue. Il donne au client l'occasion de traiter les événements et les callbacks en attente.
+
+\section{Fin de production}
+
+\begin{lstlisting}
+producer.flush()
+\end{lstlisting}
+
+\texttt{flush()} attend la livraison des messages encore en attente avant que le script ne se termine. Le code ne passe pas de délai explicite à cet appel. Le programme affiche ensuite envoyés, confirmés, erreurs, durée et débit moyen observé.
+
+Un point important pour l'oral : le code affiche les nombres mais ne vérifie pas explicitement que \texttt{flush()} retourne zéro message encore en attente. Une amélioration serait de contrôler ce retour et de faire échouer le programme si les comptes ne concordent pas.
+
+\chapter{Comment exécuter et vérifier}
+
+\section{Démarrage de l'infrastructure}
+
+Depuis la racine du dépôt, après démarrage de Docker Desktop :
+
+\begin{lstlisting}
+docker compose up -d
+docker compose ps -a
+\end{lstlisting}
+
+\texttt{-d} exécute les conteneurs en arrière-plan. Le service \texttt{kafka-init} crée le topic après que le broker est sain. Le démarrage de Kafka ne lance pas automatiquement le producteur.
+
+\section{Envoyer l'échantillon standard}
+
+\begin{lstlisting}
+docker compose run --rm producteur
+\end{lstlisting}
+
+Docker Compose construit ou utilise l'image du producteur, monte le dossier échantillon en lecture seule sous \texttt{/donnees}, puis passe au script les paramètres définis dans \texttt{docker-compose.yml} :
+
+\begin{lstlisting}
+--fichier /donnees/sample_200k.csv
+--mode rejeu
+--vitesse 600
+--limite 200000
+\end{lstlisting}
+
+\texttt{run} crée un conteneur ponctuel. \texttt{--rm} le supprime quand le programme se termine. La suppression de ce conteneur ne supprime pas les messages déjà stockés dans le volume Kafka.
+
+\section{Envoyer un lot plus petit}
+
+Pour limiter le test à 20000 lignes à un débit cible de 1000 événements par seconde :
+
+\begin{lstlisting}
+docker compose run --rm producteur \
+  --fichier /donnees/sample_200k.csv \
+  --mode fixe \
+  --debit 1000 \
+  --limite 20000
+\end{lstlisting}
+
+\section{Vérifier Kafka}
+
+Décrire le topic :
+
+\begin{lstlisting}
+docker exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 \
+  --describe --topic evenements_web
+\end{lstlisting}
+
+Lister les topics :
+
+\begin{lstlisting}
+docker exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --list
+\end{lstlisting}
+
+Consulter Kafka UI dans un navigateur : \url{http://localhost:8080}. Sélectionner le cluster \texttt{local}, puis le topic \texttt{evenements\_web} pour examiner partitions et messages.
+
+\section{Démonstration orale recommandée}
+
+\begin{enumerate}
+\item Montrer les neuf colonnes du CSV et expliquer un événement.
+\item Montrer dans Compose le broker Kafka, son port et le service qui crée le topic.
+\item Démarrer l'infrastructure et vérifier Kafka avec \texttt{docker compose ps}.
+\item Décrire le topic et expliquer les trois partitions.
+\item Envoyer un petit lot de test plutôt que de rejouer immédiatement 200000 lignes.
+\item Afficher le résultat du producteur : envoyés, confirmés, erreurs.
+\item Montrer les messages dans Kafka UI et expliquer clé, valeur et offset.
+\item Conclure en expliquant que Spark lira le topic pour la Partie 2.
+\end{enumerate}
+
+\chapter{Ce qu'il faut dire avec précision}
+
+\section{Garanties réellement fournies}
+
+\begin{itemize}
+\item Le producteur construit des messages JSON à partir des lignes CSV.
+\item Il utilise \texttt{user\_session} comme clé Kafka.
+\item Il soumet les messages de manière asynchrone et compte les callbacks de livraison.
+\item \texttt{flush()} est appelé avant l'affichage final.
+\item Le topic possède trois partitions et est conservé dans un volume Docker.
+\item Le topic a un facteur de réplication un.
+\item Le producteur ne fait pas de transaction Kafka et ne configure pas d'exactly-once.
+\item La Partie 1 ne fait pas d'ingestion HDFS et ne réalise pas le nettoyage Silver.
+\end{itemize}
+
+\section{Limites ou améliorations possibles}
+
+\begin{itemize}
+\item Vérifier et exploiter la valeur de retour de \texttt{flush()}.
+\item Gérer explicitement \texttt{BufferError} lorsque la file locale du producteur est pleine.
+\item Définir explicitement les options \texttt{acks}, \texttt{retries} et les délais de livraison selon le besoin.
+\item Valider les colonnes, les types, les dates et les valeurs métier avant l'envoi.
+\item Ajouter une stratégie de schéma partagé si plusieurs producteurs/consommateurs évoluent indépendamment.
+\item Utiliser plusieurs brokers et un facteur de réplication supérieur à un pour une plateforme résistante à la panne d'un broker.
+\item Ajouter de l'authentification et du chiffrement pour un déploiement exposé.
+\item Ne pas rejouer le même fichier sans stratégie d'idempotence, car les messages déjà présents ne sont pas effacés.
+\end{itemize}
+
+\section{Réponse honnête sur la livraison}
+
+Les callbacks permettent de compter les livraisons confirmées par le client Kafka selon la configuration utilisée. C'est utile pour vérifier le run, mais cela ne signifie pas que le pipeline complet est « exactly once ». Il n'y a pas de transaction producteur explicite, le topic n'a qu'une réplication, et les traitements aval ont leur propre sémantique.
+
+\chapter{Questions probables du professeur et réponses}
+
+Le guide contient 110 questions réparties en thèmes. Les réponses sont écrites dans un style court adapté à l'oral. Il faut comprendre les idées, et non apprendre mécaniquement chaque phrase.
+
+\section{A. Vue d'ensemble et rôle}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{Quel est l'objectif de votre Partie 1 ?} \textit{Lire un échantillon d'événements e-commerce, les sérialiser en JSON et les publier dans Kafka pour que les étapes suivantes puissent les consommer.}
+\item \textbf{Quelle est votre responsabilité personnelle dans le projet ?} \textit{Ma partie porte sur la collecte côté producteur, le lancement de Kafka et la publication des événements dans le topic \texttt{evenements\_web}.}
+\item \textbf{Quel est le chemin des données dans votre partie ?} \textit{Le CSV est lu par Python, chaque ligne devient un dictionnaire puis du JSON, et Kafka stocke le message dans une partition du topic.}
+\item \textbf{Où s'arrête la Partie 1 ?} \textit{Elle s'arrête après la publication des événements dans Kafka. La lecture par Spark et l'écriture HDFS Bronze appartiennent à la Partie 2.}
+\item \textbf{Pourquoi avez-vous choisi Kafka ?} \textit{Kafka découple le producteur des consommateurs, met les messages en tampon et permet une lecture parallèle par partitions.}
+\item \textbf{Kafka est-il le stockage final du projet ?} \textit{Non. Il est le journal de transport et de rétention des messages. HDFS sert ensuite de stockage du data lake.}
+\item \textbf{Votre producteur est-il un flux temps réel natif ?} \textit{Il simule ou rejoue un flux à partir d'un fichier historique. Il publie des messages au fil du temps, mais la source est un CSV, pas un site web en direct.}
+\item \textbf{Pourquoi utiliser un échantillon ?} \textit{Il permet de reproduire et tester le pipeline sans distribuer le jeu complet, tout en gardant un volume suffisamment important pour l'analyse.}
+\item \textbf{Le lancement de Docker envoie-t-il les événements ?} \textit{Non. Il démarre les services. Le producteur est une commande séparée, ce qui évite d'envoyer des données à chaque redémarrage de l'infrastructure.}
+\item \textbf{Comment la Partie 1 s'intègre-t-elle au pipeline global ?} \textit{Elle produit le flux Kafka que le job Spark Structured Streaming consomme pour créer Bronze.}
+\end{enumerate}
+
+\section{B. Données et contrat de message}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=11]
+\item \textbf{Quelles colonnes contient un événement ?} \textit{event\_time, event\_type, product\_id, category\_id, category\_code, brand, price, user\_id et user\_session.}
+\item \textbf{Quelles valeurs peut prendre event\_type ?} \textit{Principalement \texttt{view}, \texttt{cart} et \texttt{purchase}, qui représentent consultation, ajout au panier et achat.}
+\item \textbf{Pourquoi le format JSON ?} \textit{Il est lisible, largement supporté et permet de transporter les champs nommés sans définir une structure binaire propriétaire dans le producteur.}
+\item \textbf{Le broker Kafka valide-t-il le schéma JSON ?} \textit{Non. Kafka stocke des clés et valeurs binaires. C'est le producteur qui sérialise en JSON et le consommateur qui interprète le contenu. Aucun Schema Registry n'est configuré ici.}
+\item \textbf{Que deviennent les valeurs manquantes ?} \textit{Le code transforme les valeurs manquantes Pandas en \texttt{None}, puis JSON les sérialise comme \texttt{null}.}
+\item \textbf{Pourquoi conserver event\_time dans le JSON ?} \textit{C'est l'heure métier de l'événement. Elle sera utile aux analyses temporelles et elle est différente de l'heure à laquelle le message est ingéré.}
+\item \textbf{Les types JSON sont-ils strictement imposés par ce producteur ?} \textit{Non. Le code convertit directement les lignes Pandas en dictionnaires. Les types peuvent dépendre de l'inférence Pandas, notamment s'il existe des valeurs manquantes. La validation forte est faite en aval par le schéma Spark.}
+\item \textbf{Pourquoi le dataset contient-il une session ?} \textit{Elle permet de regrouper les actions d'un même parcours de navigation et sert ici de clé Kafka.}
+\item \textbf{La clé user\_session fait-elle partie de la valeur JSON ?} \textit{Oui. Elle est aussi passée comme clé Kafka, donc elle existe comme champ dans la valeur et comme métadonnée de routage du message.}
+\item \textbf{Que veut dire contrat de données ?} \textit{C'est la description partagée des champs, de leurs significations, types attendus et éventuelles valeurs nulles, afin que producteur et consommateur interprètent les messages de la même façon.}
+\end{enumerate}
+
+\section{C. Producteur Python}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=21]
+\item \textbf{Quel fichier contient le producteur ?} \textit{\texttt{producer\_flux.py}.}
+\item \textbf{Quel client Kafka utilisez-vous ?} \textit{Le client Python \texttt{confluent\_kafka.Producer}, fourni par le paquet confluent-kafka.}
+\item \textbf{À quoi sert argparse ?} \textit{À récupérer les paramètres de la ligne de commande : fichier, mode, débit, vitesse et limite.}
+\item \textbf{À quoi sert la variable KAFKA\_BOOTSTRAP ?} \textit{Elle permet de choisir l'adresse du broker selon l'environnement. Dans Docker elle vaut \texttt{kafka:19092}; sans variable, le code utilise \texttt{localhost:9092}.}
+\item \textbf{Pourquoi le producteur utilise-t-il une adresse différente dans Docker ?} \textit{Parce que localhost dans un conteneur désigne le conteneur lui-même. Le DNS du réseau Compose permet de joindre le broker via son nom de service \texttt{kafka}.}
+\item \textbf{Pourquoi lire le CSV en chunks de 10000 lignes ?} \textit{Pour éviter de charger le fichier entier dans un seul DataFrame. Cela réduit la mémoire de lecture, même si les lignes d'un bloc sont ensuite converties en dictionnaires.}
+\item \textbf{Pourquoi convertir la ligne en dictionnaire ?} \textit{Le dictionnaire associe chaque valeur à son nom de colonne et peut être facilement sérialisé en objet JSON.}
+\item \textbf{Pourquoi utiliser json.dumps ?} \textit{Pour transformer l'objet Python représentant la ligne en chaîne JSON, qui sera la valeur du message Kafka.}
+\item \textbf{Le producteur attend-il Kafka après chaque événement ?} \textit{Non. \texttt{produce()} est asynchrone : il place le message dans la file du client et la livraison se fait en arrière-plan.}
+\item \textbf{À quoi sert poll(0) ?} \textit{À laisser le client traiter les événements internes et appeler les callbacks disponibles sans bloquer longtemps le programme.}
+\end{enumerate}
+
+\section{D. Rythme, rejeu et horaires}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=31]
+\item \textbf{Quelle différence entre fixe et rejeu ?} \textit{Fixe vise un débit constant. Rejeu conserve les écarts temporels historiques, réduits par un facteur d'accélération.}
+\item \textbf{Comment le mode fixe calcule-t-il l'attente ?} \textit{Il calcule un instant cible à partir de l'heure de départ, du nombre déjà envoyé et du débit demandé, puis dort seulement s'il est en avance.}
+\item \textbf{Comment fonctionne le facteur vitesse ?} \textit{On divise l'écart de temps historique par le facteur. À 600, une heure historique correspond à environ six secondes de rejeu.}
+\item \textbf{Pourquoi convertir event\_time en secondes depuis Epoch ?} \textit{Pour obtenir une valeur numérique permettant de calculer les écarts entre événements et de programmer leurs instants d'émission.}
+\item \textbf{Le champ event\_time envoyé est-il remplacé par le temps de rejeu ?} \textit{Non. La conversion numérique est utilisée pour le pacing seulement. La valeur originale de la ligne est sérialisée dans le JSON.}
+\item \textbf{Qu'arrive-t-il si le producteur prend du retard ?} \textit{L'attente calculée devient nulle ou négative, donc il ne dort pas et peut envoyer les événements suivants plus vite pour rattraper le calendrier.}
+\item \textbf{Le mode rejeu garantit-il un débit parfaitement identique à l'historique ?} \textit{Non. Il reproduit les écarts temporels comme cible, mais les performances du CSV, de Python, du réseau et de Kafka influencent le rythme réel.}
+\item \textbf{Pourquoi calculer la date avant de remplacer les NaN ?} \textit{Parce que event\_time est nécessaire pour calculer les secondes de rejeu; le nettoyage des valeurs manquantes sert ensuite à construire le JSON.}
+\item \textbf{Que représente l'argument limite ?} \textit{Le nombre maximal de lignes que la boucle est autorisée à envoyer.}
+\item \textbf{Que signifie le débit moyen affiché ?} \textit{Le nombre d'événements envoyés divisé par le temps écoulé mesuré par le producteur. Ce n'est pas nécessairement le débit instantané ni la capacité maximale de Kafka.}
+\end{enumerate}
+
+\section{E. Clés, partitions, ordre et offsets}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=41]
+\item \textbf{Qu'est-ce qu'une clé Kafka ?} \textit{Une métadonnée du message utilisée notamment par le partitionneur pour choisir une partition.}
+\item \textbf{Pourquoi prendre user\_session comme clé ?} \textit{Pour que les événements d'une session soient généralement dirigés vers la même partition et puissent être lus dans leur ordre de partition.}
+\item \textbf{L'ordre global du topic est-il garanti ?} \textit{Non. L'ordre est garanti à l'intérieur d'une partition. Avec trois partitions, il n'existe pas un seul ordre total entre tous les événements.}
+\item \textbf{Qu'est-ce qu'un offset ?} \textit{La position séquentielle d'un message dans une partition. Chaque partition a sa propre séquence d'offsets.}
+\item \textbf{Combien de partitions possède le topic ?} \textit{Trois, selon la commande de création dans \texttt{docker-compose.yml}.}
+\item \textbf{Pourquoi pas une seule partition ?} \textit{Trois partitions permettent du parallélisme côté consommateurs. Une partition serait plus simple mais limiterait le parallélisme et la capacité de lecture.}
+\item \textbf{Peut-on avoir plus de consommateurs actifs que de partitions dans un même groupe ?} \textit{Oui, mais les consommateurs supplémentaires n'obtiendront pas de partition tant qu'il y en a plus que de partitions.}
+\item \textbf{La même clé garantit-elle l'ordre de bout en bout ?} \textit{Elle contribue à garder la session dans une partition, mais il faut aussi que les producteurs et consommateurs respectent leurs garanties et que les traitements aval ne réordonnent pas les données.}
+\item \textbf{Que se passe-t-il si user\_session est nulle ?} \textit{Le client peut alors traiter le message comme sans clé et le distribuer autrement. Le dataset suppose généralement une session renseignée; une validation en amont serait souhaitable.}
+\item \textbf{Le message contient-il sa partition et son offset dans son JSON ?} \textit{Non, pas dans la Partie 1. Kafka les attribue comme métadonnées de transport. Le consommateur Spark de la Partie 2 les ajoute à l'enveloppe Bronze.}
+\end{enumerate}
+
+\section{F. Livraison, erreurs et garanties}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=51]
+\item \textbf{Pourquoi utiliser un callback de livraison ?} \textit{Pour être informé de la réussite ou de l'échec de chaque message et calculer les compteurs confirmés et erreurs.}
+\item \textbf{Quand le callback est-il appelé ?} \textit{Quand le client traite ses événements, notamment par \texttt{poll()} et \texttt{flush()}.}
+\item \textbf{Quelle est la différence entre envoyé et confirmé ?} \textit{Envoyé signifie que le code a soumis le message au client. Confirmé signifie que le callback indique une livraison réussie selon les paramètres du client et du broker.}
+\item \textbf{Pourquoi appeler flush à la fin ?} \textit{Pour attendre que les messages encore en file soient traités avant la fin du processus et permettre aux callbacks finaux de s'exécuter.}
+\item \textbf{Le code contrôle-t-il le résultat de flush ?} \textit{Non. Il appelle flush mais ne vérifie pas combien de messages seraient restés en attente. C'est une amélioration importante.}
+\item \textbf{Que se passe-t-il si la file locale est pleine ?} \textit{L'appel \texttt{produce()} peut lever \texttt{BufferError}. Le code actuel ne gère pas explicitement ce cas; une version plus robuste attendrait via poll puis réessaierait.}
+\item \textbf{Le programme garantit-il exactly-once ?} \textit{Non. Il n'utilise pas de transactions Kafka ni de protocole exactly-once bout en bout.}
+\item \textbf{Le callback signifie-t-il que les données sont déjà dans HDFS ?} \textit{Non. Il concerne la livraison au broker Kafka. L'écriture HDFS est faite par le consommateur Spark de la Partie 2.}
+\item \textbf{Que signifie une erreur de callback ?} \textit{Le client Kafka a signalé que la livraison du message a échoué. Le programme incrémente le compteur d'erreurs, mais n'effectue pas de stratégie métier de reprise personnalisée.}
+\item \textbf{Comment améliorer le contrôle final ?} \textit{Vérifier le nombre retourné par flush, comparer envoyés, confirmés et erreurs, et faire terminer le script avec un code non nul si le résultat n'est pas conforme.}
+\end{enumerate}
+
+\section{G. Architecture Kafka et Docker Compose}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=61]
+\item \textbf{Qu'est-ce qu'un broker ?} \textit{Un serveur Kafka qui reçoit, stocke et sert les messages. Ici le broker tourne dans le service Docker \texttt{kafka}.}
+\item \textbf{Que fait kafka-init ?} \textit{Il attend le broker, crée le topic s'il manque puis affiche sa description.}
+\item \textbf{Pourquoi utiliser if-not-exists ?} \textit{Pour que relancer l'initialisation ne fasse pas échouer la création si le topic existe déjà.}
+\item \textbf{Qu'est-ce qu'un healthcheck Docker ?} \textit{Une commande périodique qui vérifie si le service répond. Compose peut attendre qu'un service soit sain avant d'en démarrer un dépendant.}
+\item \textbf{À quoi sert Kafka UI ?} \textit{À inspecter visuellement les topics, les partitions et les messages sans écrire un consommateur de diagnostic.}
+\item \textbf{Pourquoi le producteur est-il sous un profile Compose ?} \textit{Pour qu'il soit lancé explicitement comme tâche, plutôt que démarré automatiquement avec l'infrastructure à chaque \texttt{up}.}
+\item \textbf{Que signifie le volume kafka-data ?} \textit{C'est un stockage Docker persistant utilisé pour les données du broker, au-delà de la durée de vie d'un conteneur.}
+\item \textbf{Que fait --rm dans la commande du producteur ?} \textit{Il supprime le conteneur temporaire après sa sortie. Il ne supprime pas le volume Kafka ni les messages stockés.}
+\item \textbf{Quel est le rôle de --build dans Compose ?} \textit{Selon la commande, Compose peut construire l'image à partir du Dockerfile avant d'exécuter le service.}
+\item \textbf{Pourquoi le broker expose-t-il plusieurs listeners ?} \textit{Pour différencier le trafic entre conteneurs, l'accès depuis l'hôte et le contrôleur KRaft. Les adresses annoncées doivent être joignables depuis le client concerné.}
+\end{enumerate}
+
+\section{H. Persistance, disponibilité et sécurité}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=71]
+\item \textbf{Le topic est-il répliqué ?} \textit{Dans cette configuration, le facteur de réplication est un. Il existe une copie, ce qui convient à une démonstration locale mais pas à la haute disponibilité.}
+\item \textbf{Que se passe-t-il si le broker unique tombe ?} \textit{Kafka n'a pas d'autre réplica pour prendre le relais. Le service peut redémarrer avec son volume, mais il n'y a pas de tolérance à la perte permanente du nœud ou du volume.}
+\item \textbf{Pourquoi y a-t-il un volume de données Kafka ?} \textit{Pour que les segments Kafka survivent à la suppression ou recréation du conteneur, tant que le volume n'est pas supprimé.}
+\item \textbf{Kafka conserve-t-il les messages pour toujours ?} \textit{Pas nécessairement. La durée dépend des paramètres de rétention du broker et du topic. Il faut les vérifier; la Partie 1 ne configure pas explicitement une rétention infinie.}
+\item \textbf{La réplication et le backup sont-ils la même chose ?} \textit{Non. La réplication aide à rester disponible quand un broker tombe. Un backup est une copie de sauvegarde permettant une restauration; les deux répondent à des risques différents.}
+\item \textbf{Kafka est-il sécurisé par mot de passe ici ?} \textit{Non. La configuration locale utilise des listeners PLAINTEXT sans authentification. Elle est destinée au développement local, pas à une exposition publique.}
+\item \textbf{Peut-on exposer le port 9092 sur Internet ?} \textit{Non, pas avec cette configuration. Il faut au minimum isoler le réseau, activer TLS et une méthode d'authentification, protéger les identifiants et configurer correctement les listeners.}
+\item \textbf{Pourquoi n'y a-t-il pas ZooKeeper ?} \textit{Kafka 3.8 peut utiliser KRaft, où les métadonnées et le quorum de contrôleurs sont gérés par Kafka. Cette configuration utilise ce mode.}
+\item \textbf{Cette configuration représente-t-elle un cluster de production ?} \textit{Non. C'est une installation mono-broker de démonstration. Un environnement de production demanderait plusieurs brokers, réplication, supervision, contrôle d'accès et procédures de sauvegarde.}
+\item \textbf{Que supprime docker compose down -v ?} \textit{La commande arrête et supprime les conteneurs et supprime aussi les volumes Compose. Elle peut donc effacer les messages Kafka et les données HDFS. Il ne faut l'utiliser que si l'on veut volontairement réinitialiser les données.}
+\end{enumerate}
+
+\section{I. Tests, diagnostic et cas pratiques}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=81]
+\item \textbf{Comment savez-vous que le broker est prêt ?} \textit{Le healthcheck Kafka vérifie qu'une commande de liste des topics peut communiquer avec le broker; \texttt{docker compose ps} affiche son état.}
+\item \textbf{Comment vérifier que le topic existe ?} \textit{Avec \texttt{kafka-topics.sh --list} ou \texttt{--describe --topic evenements\_web}.}
+\item \textbf{Comment voir les données sans coder un consommateur ?} \textit{Ouvrir Kafka UI à \texttt{http://localhost:8080} et consulter le topic.}
+\item \textbf{Kafka UI affiche-t-elle le message exact ?} \textit{Oui, elle peut afficher la clé et la valeur; la valeur est du JSON si le producteur a correctement sérialisé la ligne.}
+\item \textbf{Que faire si la commande producteur dit que le broker est inaccessible ?} \textit{Vérifier Docker, l'état du service Kafka, le healthcheck, l'existence du topic, et l'adresse utilisée : \texttt{localhost:9092} depuis Windows ou \texttt{kafka:19092} depuis le conteneur.}
+\item \textbf{Que faire si aucun événement n'est envoyé ?} \textit{Vérifier le chemin CSV monté dans le conteneur, les paramètres de limite, le nom du topic et les logs du producteur.}
+\item \textbf{Comment tester sans publier 200000 messages ?} \textit{Passer une petite valeur avec \texttt{--limite}, par exemple 100 ou 1000, et vérifier le résultat dans Kafka UI.}
+\item \textbf{Comment le topic est-il choisi par le producteur ?} \textit{Le code fixe la constante \texttt{TOPIC} à \texttt{evenements\_web}; il n'y a pas d'argument CLI pour le changer actuellement.}
+\item \textbf{Si je relance le producteur, Kafka remplace-t-il les anciens messages ?} \textit{Non. Un nouvel envoi ajoute de nouveaux messages. Il peut donc y avoir des doublons logiques.}
+\item \textbf{Comment distinguer un problème de producteur d'un problème de consommateur ?} \textit{Vérifier d'abord les callbacks de livraison et les messages dans le topic. Si Kafka les contient mais que Bronze ne se remplit pas, le diagnostic concerne plutôt le consommateur de la Partie 2.}
+\end{enumerate}
+
+\section{J. Questions pièges et conception}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=91]
+\item \textbf{Pourquoi trois partitions et un seul broker ?} \textit{Les partitions démontrent le parallélisme logique, même si le broker est unique. Elles ne donnent pas à elles seules de la redondance.}
+\item \textbf{Le nombre de partitions peut-il être augmenté ?} \textit{Oui, mais cela peut changer le routage futur des clés et ne redistribue pas automatiquement les anciens événements comme on pourrait s'y attendre. Il faut planifier la modification.}
+\item \textbf{La clé user\_session est-elle une clé primaire ?} \textit{Non. C'est une clé de routage Kafka, pas un identifiant unique d'événement. Plusieurs événements partagent intentionnellement la même clé de session.}
+\item \textbf{Peut-on dédupliquer avec la seule clé de session ?} \textit{Non. Une session contient plusieurs événements valides. Il faudrait une clé d'événement unique ou des métadonnées de partition et offset pour identifier un message Kafka particulier.}
+\item \textbf{Kafka garantit-il qu'un événement ne sera jamais perdu ?} \textit{Aucune garantie absolue n'est fournie par cette configuration. La durabilité dépend des accusés, des paramètres du producteur, du broker, du facteur de réplication et du stockage. Ici le facteur de réplication un limite la résilience.}
+\item \textbf{Le code configure-t-il acks=all ?} \textit{Non, cette option n'est pas définie explicitement dans le code du producteur. Il faut donc éviter de prétendre que le projet configure explicitement cette garantie.}
+\item \textbf{Le callback compte-t-il les mêmes choses que envoyes ?} \textit{Les compteurs ont des rôles différents : envoyes augmente après soumission à la file locale, tandis que confirmes ou erreurs augmente lorsque le callback est exécuté. À la fin, on s'attend à leur réconciliation, mais le code ne la valide pas explicitement.}
+\item \textbf{La limite 200000 garantit-elle 200000 confirmations ?} \textit{Non. Elle borne les tentatives de soumission. Le résultat doit être vérifié à partir des callbacks et des erreurs.}
+\item \textbf{Qu'est-ce qui arrive si event\_time est mal formé en mode rejeu ?} \textit{La conversion Pandas des dates peut échouer et interrompre le traitement. Le code ne place pas ces lignes dans une file de rejet à cette étape.}
+\item \textbf{Qu'est-ce qui arrive si le CSV n'a pas la colonne event\_time ?} \textit{Le code échoue en essayant d'accéder à cette colonne. Une validation préalable du schéma CSV améliorerait le message d'erreur.}
+\end{enumerate}
+
+\section{K. Améliorations et questions de recul}
+
+\begin{enumerate}[label=\textbf{Q\arabic*.},start=101]
+\item \textbf{Comment géreriez-vous une file de production pleine ?} \textit{Intercepter \texttt{BufferError}, appeler \texttt{poll()} pour libérer de la place, puis retenter avec une limite de tentatives ou un délai.}
+\item \textbf{Comment amélioreriez-vous le rapport final ?} \textit{Contrôler le retour de \texttt{flush()}, vérifier que le nombre soumis égale confirmés plus erreurs, et terminer avec un code d'échec si ce n'est pas vrai.}
+\item \textbf{Comment rendre le producteur configurable ?} \textit{Ajouter des options pour le topic, le broker, la stratégie de clé, les garanties de livraison et les paramètres de reprise, tout en validant leurs valeurs.}
+\item \textbf{Comment éviter les doublons si on relance l'ingestion ?} \textit{Utiliser un identifiant source stable et une stratégie idempotente chez le consommateur, ou enregistrer un curseur de reprise qui empêche de republier les mêmes lignes. La clé de session seule ne suffit pas.}
+\item \textbf{Comment augmenter la résilience Kafka ?} \textit{Utiliser plusieurs brokers, un facteur de réplication supérieur à un, des paramètres d'accusé cohérents et une surveillance des réplicas.}
+\item \textbf{Comment sécuriser une installation distante ?} \textit{Ne pas utiliser PLAINTEXT; mettre en place TLS, authentification, autorisations, secrets gérés, pare-feu et réseau privé.}
+\item \textbf{Comment faire évoluer le schéma sans casser les consommateurs ?} \textit{Définir un contrat versionné, documenter la compatibilité des changements et éventuellement utiliser un Schema Registry avec Avro, Protobuf ou JSON Schema.}
+\item \textbf{Comment surveiller le débit de production ?} \textit{Mesurer événements par seconde, erreurs, latence de livraison, taille de file et lag des consommateurs, puis exposer ces mesures dans un outil de monitoring.}
+\item \textbf{Pourquoi ne pas envoyer directement le CSV à Spark ?} \textit{Kafka donne un point de découplage et simule un flux d'événements. Les producteurs et les consommateurs peuvent évoluer indépendamment et le consommateur peut reprendre sa lecture.}
+\item \textbf{Quelle est votre principale conclusion technique ?} \textit{La Partie 1 transforme un fichier historique en flux Kafka structuré. Elle établit le contrat entre la source et les traitements distribués, mais sa configuration actuelle reste une démonstration mono-broker, pas une plateforme de production hautement disponible.}
+\end{enumerate}
+
+\chapter{Présentation orale prête à adapter}
+
+\section{Introduction de 45 à 60 secondes}
+
+\begin{quote}
+Ma partie, la Partie 1, concerne la collecte des événements et leur publication dans Apache Kafka. Nous partons d'un échantillon CSV de 200000 interactions e-commerce. Le producteur Python lit le fichier par blocs, convertit chaque ligne en JSON, utilise l'identifiant de session comme clé et publie le message dans le topic \texttt{evenements\_web}. Le topic comporte trois partitions et Kafka UI permet de vérifier les messages. Kafka est le point de découplage entre notre source et les traitements Spark de la Partie 2, qui écriront ensuite les données brutes dans HDFS. Notre déploiement est local et utilise un broker avec un facteur de réplication un; il sert à démontrer le pipeline, mais ne constitue pas une configuration de haute disponibilité.
+\end{quote}
+
+\section{Conclusion de présentation}
+
+\begin{quote}
+Pour résumer, la Partie 1 met en place l'entrée du pipeline : une source CSV est transformée en messages JSON et déposée dans Kafka. J'ai vérifié le nombre de messages envoyés, les confirmations et la présence du topic. La suite du projet reprend ces messages pour les stocker dans Bronze, les nettoyer dans Silver, puis produire des indicateurs Gold.
+\end{quote}
+
+\section{Vérifications avant la soutenance}
+
+\begin{itemize}
+\item Savoir retrouver \texttt{producer\_flux.py} et expliquer chaque étape.
+\item Savoir expliquer pourquoi l'adresse hôte est \texttt{localhost:9092} et l'adresse conteneur \texttt{kafka:19092}.
+\item Vérifier l'état Kafka avec \texttt{docker compose ps}.
+\item Vérifier \texttt{evenements\_web} et ses trois partitions.
+\item Faire une démonstration avec un lot court avant de lancer les 200000 lignes.
+\item Ouvrir Kafka UI et savoir expliquer une clé et une valeur.
+\item Ne pas annoncer une garantie exactly-once, une réplication ou une sécurité qui ne sont pas configurées.
+\item Ne pas lancer \texttt{docker compose down -v} pendant une démonstration sans vouloir effacer les volumes.
+\item Savoir dire que la date d'événement est celle du dataset et que l'ingestion Kafka/HDFS se déroule à une autre date.
+\item Présenter les améliorations possibles comme des pistes, pas comme des fonctions déjà implémentées.
+\end{itemize}
+
+\chapter{Fiche mémoire}
+
+\begin{longtable}{p{0.25\linewidth}p{0.68\linewidth}}
+\toprule
+\textbf{Élément} & \textbf{À retenir} \\
+\midrule
+\endhead
+Source & \texttt{parts/partie1-kafka/data/sample\_200k.csv}, maximum standard : 200000 événements \\
+Producteur & \texttt{producer\_flux.py}, Python, pandas, confluent-kafka \\
+Format de valeur & JSON \\
+Clé Kafka & \texttt{user\_session} \\
+Topic & \texttt{evenements\_web} \\
+Partitions & 3 \\
+Réplication & 1, donc pas de haute disponibilité \\
+Adresse depuis Windows & \texttt{localhost:9092} \\
+Adresse depuis Compose & \texttt{kafka:19092} \\
+Kafka UI & \url{http://localhost:8080} \\
+Mode fixe & débit cible \\
+Mode rejeu & écarts temporels historiques divisés par \texttt{vitesse} \\
+Confirmation & callback asynchrone puis \texttt{flush()} \\
+Étape suivante & consommateur Spark Structured Streaming vers HDFS Bronze \\
+\bottomrule
+\end{longtable}
+
+\end{document}

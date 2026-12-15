@@ -1,0 +1,915 @@
+\documentclass[11pt,a4paper]{report}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[french]{babel}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{longtable}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\geometry{margin=2.2cm}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,pdfauthor={Equipe E-commerce Clickstream Analytics}}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,backgroundcolor=\color{gray!8},columns=fullflexible}
+\setlist[itemize]{leftmargin=1.5em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+
+\title{Rapport complet\\E-commerce Clickstream Analytics}
+\author{Documentation technique du projet}
+\date{Decembre 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+
+\chapter{Rapport complet - E-commerce Clickstream Analytics}
+\section{Resume executif}
+Le projet E-commerce Clickstream Analytics est une plateforme Big Data locale qui
+collecte, conserve, transforme, analyse et visualise les clics des visiteurs d'un
+site e-commerce.
+Le but n'est pas seulement d'enregistrer les evenements. Le projet construit une
+chaine complete, depuis la generation de donnees jusqu'a des tableaux de bord
+metiers :
+\begin{enumerate}
+\item Un producteur Python lit un fichier CSV historique et envoie les evenements dans Kafka.
+\item Kafka sert de tampon distribue et conserve temporairement les messages.
+\item Un job Spark Structured Streaming lit Kafka et ecrit les donnees brutes dans HDFS.
+\item Spark nettoie les donnees, dedoublonne les evenements et cree les zones Silver.
+\item Spark construit les indicateurs Gold, les sessions, les cohortes et les analyses ML.
+\item Apache Hudi conserve les jeux de donnees transformes avec gestion des versions.
+\item Airflow orchestre les traitements Silver, Gold, ML et l'export PostgreSQL.
+\item PostgreSQL fournit les donnees analytiques structurees.
+\item Apache Superset affiche les resultats sous forme de graphiques et dashboards.
+\end{enumerate}
+L'equivalent metier final est une plateforme permettant de comprendre :
+\begin{itemize}
+\item combien d'evenements sont recus ;
+\item quels produits sont consultes, ajoutes au panier ou achetes ;
+\item quelles categories performent le mieux ;
+\item quels utilisateurs et sessions se transforment en clients ;
+\item quelle est la progression dans le tunnel de conversion ;
+\item quel est le comportement de retention des utilisateurs ;
+\item quelle session risque de conduire a un achat.
+\end{itemize}
+\bigskip\hrule\bigskip
+\section{Probleme metier represente}
+Les actions d'un visiteur sont appelees \textbf{evenements de parcours}. Dans ce projet,
+un evenement contient notamment :
+\begin{center}\begin{longtable}{p{0.12\linewidth}|p{0.32\linewidth}}
+\toprule
+Champ & Signification\\
+\midrule
+\texttt{event\_time} & date et heure de l'action\\
+\texttt{event\_type} & type d'action : \texttt{view}, \texttt{cart} ou \texttt{purchase}\\
+\texttt{product\_id} & identifiant du produit concerne\\
+\texttt{category\_id} & identifiant numerique de la categorie\\
+\texttt{category\_code} & chemin metier de la categorie\\
+\texttt{brand} & marque du produit\\
+\texttt{price} & prix du produit\\
+\texttt{user\_id} & identifiant stable de l'utilisateur\\
+\texttt{user\_session} & identifiant de la session de navigation\\
+\bottomrule
+\end{longtable}\end{center}
+Les trois types d'evenements representent les principales actions du parcours :
+\begin{itemize}
+\item \texttt{view} : l'utilisateur consulte un produit ;
+\item \texttt{cart} : l'utilisateur ajoute le produit au panier ;
+\item \texttt{purchase} : l'utilisateur achete le produit.
+\end{itemize}
+Ces donnees permettent de construire des indicateurs tels que le nombre de vues,
+le chiffre d'affaires observe, le nombre de sessions converties ou le taux de
+passage d'une etape du tunnel a la suivante.
+\bigskip\hrule\bigskip
+\section{Architecture globale}
+\begin{lstlisting}
+                                      ┌───────────────────────┐
+                                      │  Docker Compose       │
+                                      │  environnement unique │
+                                      └───────────┬───────────┘
+                                                  │
+echantillon CSV                                   ▼
+      │                                  ┌────────────────┐
+      └──────────────────────────────────►│ Producteur     │
+                                         │ Python         │
+                                         └───────┬────────┘
+                                                 │ JSON
+                                                 ▼
+                                         ┌────────────────┐
+                                         │ Apache Kafka   │
+                                         │ topic :        │
+                                         │ evenements_web │
+                                         └───────┬────────┘
+                                                 │ Streaming
+                                                 ▼
+                                         ┌────────────────┐
+                                         │ Apache Spark   │
+                                         │ Structured     │
+                                         │ Streaming      │
+                                         └───────┬────────┘
+                                                 │ JSONL
+                                                 ▼
+                                         ┌────────────────┐
+                                         │ HDFS - Bronze  │
+                                         │ donnees brutes │
+                                         └───────┬────────┘
+                                                 │
+                                                 ▼
+                                         ┌────────────────┐
+                                         │ Spark - Silver │
+                                         │ nettoyage      │
+                                         │ validation     │
+                                         │ dedoublonnage  │
+                                         └───────┬────────┘
+                                                 │
+                       ┌─────────────────────────┼─────────────────────────┐
+                       ▼                         ▼                         ▼
+                ┌────────────┐           ┌─────────────┐          ┌────────────┐
+                │ Gold Core │           │ Gold Analytics│         │ MLlib     │
+                │ metriques  │           │ sessions      │         │ prediction│
+                │ produits   │           │ cohortes      │         │ achat     │
+                └─────┬──────┘           └──────┬────────┘         └─────┬──────┘
+                      │                         │                        │
+                      └───────────────┬─────────┴────────────────────────┘
+                                      │ Apache Hudi COW
+                                      ▼
+                               ┌─────────────┐
+                               │ PostgreSQL  │
+                               │ analytique  │
+                               └──────┬──────┘
+                                      ▼
+                               ┌─────────────┐
+                               │ Apache      │
+                               │ Superset    │
+                               └─────────────┘
+\end{lstlisting}
+Airflow se trouve au centre de l'execution quotidienne. Il declenche les verifications,
+les traitements Spark, les controles de sortie et l'export vers PostgreSQL.
+\bigskip\hrule\bigskip
+\section{Technologies utilisees}
+\begin{center}\begin{longtable}{p{0.12\linewidth}|p{0.32\linewidth}|p{0.32\linewidth}}
+\toprule
+Technologie & Role dans le projet & Emplacement\\
+\midrule
+Docker Desktop & Execute tous les services dans des conteneurs & Machine locale\\
+Docker Compose & Definit les relations entre services & \texttt{docker-compose.yml}\\
+Python & Producteur, scripts utilitaires et transformations & Racine et Airflow\\
+Apache Kafka 3.8 & Transport des evenements & Service \texttt{kafka}\\
+Hadoop HDFS 3.5 & Stockage des zones Bronze, Silver, Gold et ML & Services \texttt{namenode} et \texttt{datanode}\\
+Apache Spark 3.5.1 & Nettoyage, agrégation, Hudi et Machine Learning & Service/image \texttt{clickstream-spark}\\
+PySpark & API Python pour Spark & Jobs sous \texttt{parts/partie2-ingestion/jobs/} et \texttt{parts/partie3-analytics/jobs/}\\
+Apache Hudi 0.15 & Tables de donnees versionnees, type Copy-On-Write & Silver et Gold\\
+Apache Airflow 2.10.5 & Planification et validation des traitements & \texttt{airflow/}\\
+PostgreSQL 17 & Stockage analytique pour Superset & Base analytique et metadonnees\\
+Apache Superset 6 & Visualisation des metriques & Service \texttt{superset}\\
+\bottomrule
+\end{longtable}\end{center}
+\bigskip\hrule\bigskip
+\section{Organisation du depot}
+\subsection{Fichiers d'orchestration}
+\begin{itemize}
+\item \texttt{docker-compose.yml} : compose tous les services du projet.
+\item \texttt{start\_analytics.ps1} : genere les secrets locaux, construit les images et demarre
+\end{itemize}
+  l'infrastructure complete.
+\begin{itemize}
+\item \texttt{run\_pipeline.bat} : automatisation Windows pour ingestion, Bronze et traitement DAG.
+\item \texttt{.env.example} : modele des variables d'environnement.
+\item \texttt{.env} : secrets locaux generes automatiquement. Ce fichier ne doit pas etre partage
+\end{itemize}
+  ou ajoute au depot Git.
+\subsection{Ingestion}
+\begin{itemize}
+\item \texttt{parts/partie1-kafka/producer/producer\_flux.py} : producteur Kafka principal.
+\item \texttt{parts/partie1-kafka/data/sample\_200k.csv} : donnees source de 200000 evenements.
+\item \texttt{parts/partie2-ingestion/jobs/kafka\_to\_bronze\_streaming.py} : streaming Kafka vers HDFS Bronze.
+\item \texttt{parts/partie2-ingestion/tests/fixtures/consumer-test-events.jsonl} : exemple d'evenements pour les tests.
+\end{itemize}
+\subsection{Spark}
+\begin{itemize}
+\item \texttt{parts/partie3-analytics/jobs/bronze\_to\_silver.py} : traitement general Bronze vers Silver.
+\item \texttt{parts/partie3-analytics/jobs/silver\_to\_gold.py} : fonctions metiers communes des agregations Gold.
+\item \texttt{parts/partie3-analytics/jobs/gold\_core\_hudi.py} : metriques quotidiennes, produits, categories et tunnel.
+\item \texttt{parts/partie3-analytics/jobs/gold\_analytics\_hudi.py} : sessions et cohortes.
+\item \texttt{parts/partie3-analytics/jobs/ml\_purchase\_prediction.py} : modele de prediction d'achat.
+\item \texttt{parts/partie3-analytics/jobs/export\_gold\_to\_postgres.py} : export des quatre tables Gold principales.
+\end{itemize}
+\subsection{Airflow}
+\begin{itemize}
+\item \texttt{parts/partie4-orchestration/airflow/dags/clickstream\_pipeline.py} : DAG principal des traitements.
+\item \texttt{parts/partie4-orchestration/airflow/dags/clickstream\_ingestion.py} : DAG d'ingestion par lots.
+\item \texttt{parts/partie4-orchestration/airflow/scripts/pipeline\_utils.py} : fonctions d'execution, controles et validations.
+\end{itemize}
+\subsection{Superset}
+\begin{itemize}
+\item \texttt{parts/partie4-orchestration/superset/init-db.sh} : cree les utilisateurs et bases PostgreSQL.
+\item \texttt{parts/partie4-orchestration/superset/superset\_config.py} : configuration du serveur Superset.
+\item \texttt{parts/partie4-orchestration/superset/exports/clickstream\_dashboard.zip} : dashboard exporte a importer.
+\end{itemize}
+\subsection{Partie 3}
+\begin{itemize}
+\item \texttt{parts/partie3-analytics/jobs/partie3\_analytics.py} : analyses avancees et rapports Parquet/Hudi.
+\item \texttt{parts/partie3-analytics/jobs/partie3\_verify.py} : verification des sorties avancees.
+\item \texttt{parts/partie3-analytics/jobs/experiments/} : variantes des experiences ML.
+\item \texttt{parts/partie3-analytics/jobs/partie3\_spark\_mllib/} : analyses sessions/cohortes et demonstrations Hudi.
+\end{itemize}
+\bigskip\hrule\bigskip
+\section{La file Kafka}
+\subsection{Topic}
+Le topic principal est \texttt{evenements\_web}.
+Il contient trois partitions, ce qui permet un traitement parallele. La cle de chaque
+message est \texttt{user\_session}. Ainsi, les evenements d'une meme session sont places
+sur la meme partition, ce qui preserve leur regroupement.
+Depuis l'hote Windows, Kafka est expose sur \texttt{localhost:9092}. Depuis les conteneurs,
+Kafka est joint avec \texttt{kafka:19092}.
+\subsection{Production}
+Le producteur \texttt{producer\_flux.py} lit un fichier CSV par paquets de 10000 lignes.
+Chaque ligne devient un objet JSON.
+Il propose deux modes :
+\begin{itemize}
+\item \textbf{fixe} : produit les evenements a un debit constant ;
+\item \textbf{rejeu} : respecte la difference d'horaires entre les evenements historiques,
+\end{itemize}
+  acceleree par un facteur de vitesse.
+Dans Docker Compose, le producteur est configure pour rejouer 200000 evenements
+avec un debit accelere.
+Un message n'est considere confirme que lorsque Kafka retourne l'accuse de reception.
+Le nombre attendu en cas d'execution normale est :
+\begin{lstlisting}
+Envoyes : 200000 | Confirmes : 200000 | Erreurs : 0
+\end{lstlisting}
+Il est recommande de ne pas rejouer automatiquement l'echantillon complet tant que
+les 200000 evenements sont deja presents dans le topic.
+\bigskip\hrule\bigskip
+\section{HDFS Bronze}
+Le job \texttt{kafka\_to\_bronze\_streaming.py} utilise Spark Structured Streaming.
+Son fonctionnement est :
+\begin{enumerate}
+\item Lire les donnees du topic Kafka a partir d'un checkpoint.
+\item Convertir chaque valeur JSON en structure Spark.
+\item Ajouter les metadonnees Kafka : topic, partition et offset.
+\item Construire une enveloppe :
+\end{enumerate}
+\begin{lstlisting}
+{
+  "event": {
+    "event_time": "...",
+    "event_type": "view"
+  },
+  "_kafka": {
+    "topic": "evenements_web",
+    "partition": 0,
+    "offset": 123
+  }
+}
+\end{lstlisting}
+\begin{enumerate}
+\item Ecrire chaque micro-lot sous forme de fichiers JSONL dans une partition datee.
+\end{enumerate}
+Le chemin general est :
+\begin{lstlisting}
+/bronze/evenements_web/date=YYYY-MM-DD/
+\end{lstlisting}
+La date utilisee est la date UTC d'ingestion dans HDFS. Elle ne correspond pas
+necessairement a la date originale d'une interaction dans le fichier source.
+Spark utilise un checkpoint HDFS pour retenir la position du streaming :
+\begin{lstlisting}
+/checkpoints/bronze/evenements_web
+\end{lstlisting}
+La semantique est l'ecriture puis l'engagement des offsets : Kafka ne confirme
+progressivement son statut que lorsque Spark a reussi a enregistrer le micro-lot
+dans HDFS.
+\bigskip\hrule\bigskip
+\section{Zone Silver}
+La zone Silver regroupe les evenements lus depuis Bronze, transforms et valides.
+Le traitement \texttt{bronze\_to\_silver.py} realise les operations suivantes.
+\subsection{Lecture schemae}
+Le JSON est lu avec un schéma explicite. Les champs inattendus ou mal formes sont
+detectes. Le champ \texttt{\_corrupt\_record} garde la trace d'un JSON invalide.
+\subsection{Normalisation du temps}
+Deux formats sont acceptes :
+\begin{itemize}
+\item \texttt{2019-10-01 05:30:07 UTC} ;
+\item \texttt{2026-11-22T12:20:00Z}.
+\end{itemize}
+Le champ normalise \texttt{event\_time} est au format horodatage Spark.
+\subsection{Validation}
+Les rejets possibles sont accumules dans \texttt{rejection\_reason} :
+\begin{itemize}
+\item JSON invalide ;
+\item type d'evenement invalide ;
+\item identifiant produit invalide ;
+\item identifiant utilisateur invalide ;
+\item date invalide ;
+\item prix absent ou negatif ;
+\item session absente ;
+\item metadonnees Kafka absentes.
+\end{itemize}
+Un evenement peut etre rejeté pour plusieurs raisons.
+\subsection{Dedoublonnage technique}
+Les metadonnees Kafka permettent d'identifier exactement un evenement :
+\begin{lstlisting}
+topic + partition + offset
+\end{lstlisting}
+Le premier enregistrement pour une meme combinaison est conserve.
+\subsection{Dedoublonnage metier}
+Le projet detecte egalement les repetitions ayant les neuf champs metiers identiques.
+Le premier evenement est conserve en Silver. Les doublons sont places dans Rejects
+avec le motif \texttt{duplicate\_business\_event}.
+Cette etape peut supprimer plusieurs lignes identiques meme si elles correspondent
+occasionnellement a des actions tres proches. Elle est necessaire parce que le
+jeu source ne fournit pas d'identifiant d'evenement unique.
+\subsection{Apache Hudi Silver}
+Silver est conserve comme table Apache Hudi Copy-On-Write.
+\begin{itemize}
+\item Clé d'enregistrement : topic, partition Kafka et offset ;
+\item champ de partition : \texttt{event\_date} ;
+\item champ de precombinaison : \texttt{updated\_at}.
+\end{itemize}
+Cette methode permet d'identifier les evenements et de les reconstruire sans
+dupliquer une meme clé lors d'une reexecution.
+La sortie est généralement située sous :
+\begin{lstlisting}
+/silver/airflow/date=YYYY-MM-DD
+/rejects/airflow/date=YYYY-MM-DD
+\end{lstlisting}
+\bigskip\hrule\bigskip
+\section{Zone Gold}
+Les tables Gold sont des vues analytiques preparees pour les dashboards.
+\subsection{Daily metrics}
+Une ligne par jour contient :
+\begin{itemize}
+\item nombre total d'evenements ;
+\item nombre de vues ;
+\item nombre d'ajouts au panier ;
+\item nombre d'achats ;
+\item nombre d'utilisateurs distincts ;
+\item nombre de sessions distinctes ;
+\item valeur observee des achats.
+\end{itemize}
+Le champ \texttt{purchase\_value} correspond a la somme des prix des evenements
+\texttt{purchase}. Il ne remplace pas un chiffre d'affaires comptable certifie.
+\subsection{Product performance}
+Une ligne par couple jour/produit contient :
+\begin{itemize}
+\item vues ;
+\item paniers ;
+\item achats ;
+\item utilisateurs uniques ;
+\item valeur d'achat ;
+\item marque et categorie representees.
+\end{itemize}
+\subsection{Category performance}
+Une ligne par couple jour/categorie contient :
+\begin{itemize}
+\item vues ;
+\item paniers ;
+\item achats ;
+\item produits distincts ;
+\item utilisateurs distincts ;
+\item valeur d'achat.
+\end{itemize}
+Les categories ayant un identifiant nul sont exclues.
+\subsection{Conversion metrics}
+Cette table calcule un tunnel sequentiel :
+\begin{lstlisting}
+vue -> panier apres la vue -> achat apres le panier
+\end{lstlisting}
+Les horodatages doivent être strictement croissants. Une meme seconde ou un
+evenement hors de l'ordre chronologique ne fait pas avancer le tunnel.
+Les taux calculés sont :
+\begin{itemize}
+\item consultation vers panier ;
+\item panier vers achat ;
+\item consultation vers achat.
+\end{itemize}
+\subsection{Sessions}
+Une ligne par utilisateur/session contient notamment :
+\begin{itemize}
+\item heure de début ;
+\item heure de fin ;
+\item durée ;
+\item nombre d'evenements ;
+\item nombre de produits distincts ;
+\item vues, paniers et achats ;
+\item valeur d'achat ;
+\item conversion ;
+\item rebond, c'est-a-dire une session contenant un seul evenement.
+\end{itemize}
+\subsection{Cohortes}
+Une cohorte est definie comme l'ensemble des utilisateurs vus pour la première fois
+pendant une période observee.
+Pour chaque jour :
+\begin{itemize}
+\item \texttt{cohort\_size} donne la taille initiale de la cohorte ;
+\item \texttt{active\_users} donne les utilisateurs revenus ;
+\item \texttt{retention\_rate} donne le pourcentage de retour.
+\end{itemize}
+La premiere date observee est considere comme J0. Sans historique couvrant plusieurs
+jours, il est impossible d'observer J+1 ou J+7.
+Les tables Gold utilisent egalement Hudi COW. Elles sont partiellement repartitionnees
+par date ou par clé de session selon leur grain.
+\bigskip\hrule\bigskip
+\section{Machine Learning}
+Le modele est un modele de regression logistique construit avec Spark MLlib.
+\subsection{Objectif}
+Predire si une session achetera apres son premier evenement eligible.
+Le point de decision, appele T0, correspond au premier evenement \texttt{view} ou \texttt{cart}
+d'une session.
+Le modele cherche donc a répondre :
+> A partir des premières informations connues, cette session va-t-elle acheter plus tard ?
+\subsection{Label}
+Le label est egal a 1 si la session contient un achat après T0.
+Une session commençant directement par un achat est exclue.
+\subsection{Variables numeriques}
+Le modele utilise notamment :
+\begin{itemize}
+\item prix transformé avec \texttt{log1p} ;
+\item indicateur d'ajout au panier ;
+\item connaissance d'une categorie ;
+\item connaissance d'une marque ;
+\item heure cyclique ;
+\item nombre historique d'achats ;
+\item nombre historique de paniers ;
+\item nombre historique d'evenements ;
+\item ancienneté approximative depuis la dernière session ;
+\item taux d'achat historique ;
+\item taux de panier historique.
+\end{itemize}
+\subsection{Variables categorielles}
+\begin{itemize}
+\item niveau principal de \texttt{category\_code} ;
+\item sous-niveau de \texttt{category\_code} ;
+\item marque, regroupée dans les 50 marques les plus fréquentes du jeu d'entraînement.
+\end{itemize}
+Les categories, marques ou valeurs absentes sont representees comme \texttt{unknown}.
+\subsection{Separation des donnees}
+Les sessions sont divisees par utilisateur afin qu'une meme personne n'apparaisse pas
+a la fois dans l'entraînement et dans le test.
+Cette separation evite une fuite directe entre train et test.
+\subsection{Importance du temps}
+L'historique utilisateur est construit seulement avec des sessions terminees avant T0.
+Le modele n'utilise donc pas :
+\begin{itemize}
+\item l'achat du milieu de la session courante ;
+\item les événements terminaux de la session courante ;
+\item les sessions futures ;
+\item les sessions chevauchees non encore terminees.
+\end{itemize}
+\subsection{Sorties}
+Le traitement enregistre :
+\begin{itemize}
+\item \texttt{/ml/airflow/date=YYYY-MM-DD/model} : modèle Spark ;
+\item \texttt{/ml/airflow/date=YYYY-MM-DD/metrics} : metriques d'evaluation ;
+\item \texttt{/ml/airflow/date=YYYY-MM-DD/predictions} : predictions de test.
+\end{itemize}
+Le modele est une aide predictive, pas une certitude. Avec un petit échantillon ou
+une seule journée observable, ses resultats ne peuvent pas être generaliés.
+\bigskip\hrule\bigskip
+\section{Apache Airflow}
+\subsection{DAG principal}
+Le DAG \texttt{clickstream\_pipeline} contient les tâches suivantes :
+\begin{enumerate}
+\item \texttt{check\_environment}
+\item \texttt{check\_infrastructure}
+\item \texttt{check\_bronze\_availability}
+\item \texttt{validate\_bronze}
+\item \texttt{verify\_bronze\_fingerprint}
+\item \texttt{spark\_silver}
+\item \texttt{spark\_rejects}
+\item \texttt{validate\_silver\_rejects}
+\item \texttt{gold\_core}
+\item \texttt{gold\_analytics}
+\item \texttt{ml\_training}
+\item \texttt{verify\_final\_bronze\_fingerprint}
+\item \texttt{validate\_outputs}
+\item \texttt{export\_gold\_to\_postgres}
+\end{enumerate}
+Chaque tâche attend que la précédente réussisse. Un traitement ne doit pas produire
+une suite erronée silencieusement.
+\subsection{Date de traitement}
+Le paramètre principal est \texttt{process\_date}, au format \texttt{YYYY-MM-DD}.
+Il doit correspondre a une partition HDFS Bronze existante. Sinon, Airflow saute
+le lot avec l'état \texttt{skipped}.
+Si aucun paramètre n'est fourni pour une execution planifiee, Airflow utilise
+generalement le jour précédent l'intervalle planifié.
+\subsection{Empreinte de Bronze}
+Avant de traiter les données, Airflow calcule une empreinte de contrôle des fichiers
+Bronze. Elle est enregistrée sous :
+\begin{lstlisting}
+/airflow_metadata/date=YYYY-MM-DD/bronze.sha256
+\end{lstlisting}
+Si les fichiers changent après le premier enregistrement, le traitement est bloqué.
+Cette mesure evite de recalculer Silver ou Gold sur des données modifiées à mi-cycle.
+\subsection{Relance d'une tâche}
+L'orchestration vérifie certaines sorties avant de relancer un traitement.
+\begin{itemize}
+\item Si Silver est complet, elle peut sauter sa recréation.
+\item Si Gold est complet, elle peut sauter sa recréation.
+\item Si le ML est complet, elle peut sauter son recalcul.
+\item Une sortie incomplète peut provoquer un blocage explicite plutôt qu'une
+\end{itemize}
+  écriture potentiellement corrompue.
+Cette logique rend les relances plus sûres.
+\bigskip\hrule\bigskip
+\section{PostgreSQL analytique}
+Le service \texttt{analytics-postgres} expose PostgreSQL localement sur le port \texttt{5434}.
+Il contient :
+\begin{itemize}
+\item une base \texttt{analytics} pour les données analytiques ;
+\item une base \texttt{superset\_meta} pour les métadonnées de Superset ;
+\item les utilisateurs \texttt{analytics\_user} et \texttt{superset\_user}.
+\end{itemize}
+Le job \texttt{export\_gold\_to\_postgres.py} exporte les tables suivantes :
+\begin{itemize}
+\item \texttt{daily\_metrics} ;
+\item \texttt{product\_performance} ;
+\item \texttt{category\_performance} ;
+\item \texttt{conversion\_metrics}.
+\end{itemize}
+Chaque export utilise une table temporaire puis une transaction PostgreSQL.
+Le nombre de lignes est vérifié entre Hudi et PostgreSQL. Si les totaux differents,
+l'export est interrompu.
+Les données exportées pour une même date sont remplacées avant reinsertion. Cela
+evite les doublons lors d'une nouvelle execution.
+\bigskip\hrule\bigskip
+\section{Apache Superset}
+Superset fournit la couche de restitution finale.
+Les sorties attendues sont :
+\begin{itemize}
+\item redirection vers une interface web ;
+\item tableaux de bord ;
+\item graphiques quotidiens ;
+\item classement des produits ;
+\item analyse des categories ;
+\item tunnel de conversion ;
+\item indicateurs sessions et cohortes si les sources sont connectées.
+\end{itemize}
+L'interface est disponible sur :
+\begin{lstlisting}
+http://localhost:8088
+\end{lstlisting}
+Airflow est disponible sur :
+\begin{lstlisting}
+http://localhost:8081
+\end{lstlisting}
+Kafka UI est disponible sur :
+\begin{lstlisting}
+http://localhost:8080
+\end{lstlisting}
+L'interface HDFS est disponible sur :
+\begin{lstlisting}
+http://localhost:9870
+\end{lstlisting}
+\bigskip\hrule\bigskip
+\section{Demarrage sur un poste Windows}
+\subsection{Prerequis}
+\begin{itemize}
+\item Docker Desktop démarré ;
+\item Git ;
+\item Python 3 ;
+\item PowerShell ;
+\item ressources suffisantes pour Kafka, HDFS, Spark, Airflow et Superset.
+\end{itemize}
+\subsection{Demarrage complet}
+Depuis la racine du projet :
+\begin{lstlisting}
+powershell -ExecutionPolicy Bypass -File .\textbackslash{}start_analytics.ps1
+\end{lstlisting}
+Le script :
+\begin{enumerate}
+\item crée les secrets dans \texttt{.env} si nécessaire ;
+\item démarre Kafka et HDFS ;
+\item construit les images nécessaires ;
+\item initialise Airflow ;
+\item démarre PostgreSQL analytique ;
+\item initialise Superset ;
+\item démarre Superset.
+\end{enumerate}
+Les mots de passe generes sont conserves dans \texttt{.env}.
+\subsection{Demarrage leger}
+Pour démarrer seulement l'infrastructure de collecte :
+\begin{lstlisting}
+docker compose up -d
+\end{lstlisting}
+Cette commande démarre Kafka, HDFS, Kafka UI et les services associés.
+\subsection{Pipeline automatique Windows}
+\begin{lstlisting}
+.\textbackslash{}run_pipeline.bat
+\end{lstlisting}
+Ce script :
+\begin{itemize}
+\item vérifie Docker ;
+\item démarre Kafka et HDFS ;
+\item construit Spark ;
+\item produit les 200000 événements ;
+\item démarre le consommateur Kafka vers Bronze ;
+\item attend le lag Kafka égal à zéro ;
+\item déclenche le DAG Airflow.
+\end{itemize}
+Il faut l'utiliser avec prudence car l'envoi du fichier de 200000 événements peut
+dupliquer des données dans un topic déjà alimenté.
+\bigskip\hrule\bigskip
+\section{Demarrage manuel detaille}
+\subsection{Etape 1 - Démarrer l'infrastructure}
+\begin{lstlisting}
+docker compose up -d
+docker compose ps -a
+\end{lstlisting}
+\subsection{Etape 2 - Envoyer les événements}
+\begin{lstlisting}
+docker compose run --rm producteur
+\end{lstlisting}
+\subsection{Etape 3 - Demarrer le consommateur Bronze}
+\begin{lstlisting}
+docker compose --profile consumer up -d consumer-hdfs
+docker compose logs -f consumer-hdfs
+\end{lstlisting}
+\subsection{Etape 4 - Surveiller le groupe consommateur}
+\begin{lstlisting}
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh `
+  --bootstrap-server localhost:9092 `
+  --group hdfs-bronze-consumer `
+  --describe
+\end{lstlisting}
+Le lag doit devenir zéro.
+\subsection{Etape 5 - Verifier Bronze}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /bronze/evenements_web
+\end{lstlisting}
+\subsection{Etape 6 - Construire Spark}
+\begin{lstlisting}
+docker compose build spark
+\end{lstlisting}
+\subsection{Etape 7 - Executer les tests}
+\begin{lstlisting}
+docker compose run --rm spark python -m unittest discover -s /workspace/parts/partie2-ingestion/tests -v
+docker compose run --rm spark python -m unittest discover -s /workspace/parts/partie3-analytics/tests -v
+docker compose run --rm spark python -m unittest discover -s /workspace/parts/partie3-analytics/jobs/advanced_analytics/tests -v
+\end{lstlisting}
+\subsection{Etape 8 - Declencher le DAG}
+Dans l'interface Airflow :
+\begin{enumerate}
+\item ouvrir \texttt{clickstream\_pipeline} ;
+\item retirer sa pause ;
+\item declencher le DAG ;
+\item fournir \texttt{process\_date} égal a une partition Bronze existante.
+\end{enumerate}
+Depuis PowerShell :
+\begin{lstlisting}
+docker exec ecommerce-clickstream-analytics-airflow-scheduler-1 `
+  airflow dags unpause clickstream_pipeline
+\end{lstlisting}
+Puis remplacer la date par une partition réellement presente :
+\begin{lstlisting}
+docker exec ecommerce-clickstream-analytics-airflow-scheduler-1 `
+  airflow dags trigger clickstream_pipeline `
+  --conf '{\textbackslash{}"process_date\textbackslash{}":\textbackslash{}"2026-12-15\textbackslash{}"}'
+\end{lstlisting}
+\bigskip\hrule\bigskip
+\section{Verification des sorties}
+\subsection{Kafka}
+\begin{lstlisting}
+docker exec kafka /opt/kafka/bin/kafka-topics.sh `
+  --bootstrap-server localhost:9092 `
+  --describe --topic evenements_web
+\end{lstlisting}
+\subsection{Bronze}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /bronze/evenements_web
+\end{lstlisting}
+\subsection{Silver}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /silver/airflow
+\end{lstlisting}
+\subsection{Rejects}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /rejects/airflow
+\end{lstlisting}
+\subsection{Gold}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /gold/airflow
+\end{lstlisting}
+\subsection{ML}
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /ml/airflow
+\end{lstlisting}
+\subsection{PostgreSQL}
+\begin{lstlisting}
+docker exec clickstream-analytics-postgres psql `
+  -U postgres -d analytics `
+  -c "SELECT * FROM daily_metrics;"
+\end{lstlisting}
+\bigskip\hrule\bigskip
+\section{Controles et fiabilite}
+Le projet contient plusieurs gardes de fiabilité.
+\subsection{Descriptions explicites}
+Les schémas Spark sont defines explicitement pour éviter qu'un mauvais type soit
+deviné automatiquement.
+\subsection{Controle de la presence des donnees}
+Airflow vérifie que la partition Bronze existe avant de lancer les traitements.
+\subsection{Empreinte de données}
+Une empreinte SHA-256 est enregistrée pour empêcher les modifications silencieuses
+de Bronze pendant le pipeline.
+\subsection{Controle des résultats}
+Les tables Hudi sont vérifiées par la présence de :
+\begin{itemize}
+\item \texttt{hoodie.properties} ;
+\item un commit ou un replacecommit.
+\end{itemize}
+Les artefacts ML sont vérifiés par leurs chemins \texttt{\_SUCCESS}.
+\subsection{Controle PostgreSQL}
+Le nombre de lignes Hudi est comparé au nombre de lignes inséré dans PostgreSQL.
+\subsection{Transactions}
+L'export PostgreSQL utilise une transaction globale. Si une table échoue, la
+transaction est annulée.
+\subsection{Tracabilité}
+Kafka fournit topic, partition et offset. HDFS fournit les chemins par date.
+Airflow fournit les logs des tâches. PostgreSQL fournit les données exportées.
+\bigskip\hrule\bigskip
+\section{Depannage}
+\subsection{Docker Desktop indique que le daemon est inaccessible}
+Demarrer Docker Desktop, attendre que le moteur Linux soit actif, puis :
+\begin{lstlisting}
+docker info
+\end{lstlisting}
+\subsection{HDFS reste unhealthy}
+Attendre la sortie du safe mode :
+\begin{lstlisting}
+docker exec namenode hdfs dfsadmin -safemode get
+docker exec namenode hdfs dfsadmin -report
+\end{lstlisting}
+Redémarrer seulement HDFS si nécessaire :
+\begin{lstlisting}
+docker restart namenode datanode
+\end{lstlisting}
+\subsection{Kafka UI ne démarre pas}
+\begin{lstlisting}
+docker compose restart kafka-ui
+docker compose logs kafka-ui
+\end{lstlisting}
+\subsection{Airflow affiche une erreur de mot de passe PostgreSQL}
+La base peut avoir été initialisée avec une ancienne valeur \texttt{.env}.
+Synchroniser manuellement le mot de passe avec la variable courante, sans supprimer
+le volume :
+\begin{lstlisting}
+docker compose up -d airflow-postgres
+docker exec ecommerce-clickstream-analytics-airflow-postgres-1 psql `
+  -U postgres -c "ALTER USER airflow PASSWORD 'nouveau_mot_de_passe';"
+docker compose restart airflow-webserver airflow-scheduler
+\end{lstlisting}
+Ne jamais afficher le mot de passe en clair dans les notes Git, captures d'écran ou
+issues.
+\subsection{Airflow indique un problème de droits dans \texttt{logs}}
+Le dossier \texttt{parts/partie4-orchestration/airflow/logs} doit être accessible au conteneur.
+Dans l'environnement actuel, les conteneurs Airflow peuvent avoir été lancés en
+utilisateur root pour corriger le montage Windows.
+\subsection{L'interface Airflow reste vide}
+Attendre deux minutes puis consulter les logs :
+\begin{lstlisting}
+docker logs --tail 100 ecommerce-clickstream-analytics-airflow-webserver-1
+docker logs --tail 100 ecommerce-clickstream-analytics-airflow-scheduler-1
+\end{lstlisting}
+Le nombre de workers peut être réduit en cas de manque de mémoire.
+\subsection{Un DAG reste queued}
+Verifier que le DAG est depause :
+\begin{lstlisting}
+docker exec ecommerce-clickstream-analytics-airflow-scheduler-1 `
+  airflow dags unpause clickstream_pipeline
+\end{lstlisting}
+Vérifier aussi que \texttt{process\_date} correspond à une partition Bronze.
+\subsection{Le spark-submit échoue}
+Commencer par consulter les logs Airflow. Si l'image Spark manque :
+\begin{lstlisting}
+docker compose build spark
+\end{lstlisting}
+\subsection{Les données sont déjà présentes}
+Ne pas supprimer les volumes et ne pas relancer aveuglement le producteur.
+Les données persistantes peuvent être observées avec :
+\begin{lstlisting}
+docker exec namenode hdfs dfs -ls -R /
+\end{lstlisting}
+La suppression est a reserver aux environnements de test et doit etre explicitement
+intentionnelle.
+\bigskip\hrule\bigskip
+\section{Limites du projet}
+\subsection{Source e-commerce historique}
+Le fichier couvre principalement une donnée historique. La date d'evenement peut
+etre différente de la date d'ingestion.
+\subsection{Dédoublonnage métier}
+Le projet ne possède pas d'identifiant métier unique pour chaque clic. Deux actions
+identiques aux neuf champs sont considérées comme le même evenement.
+\subsection{Tunnel sans identité produit}
+Le tunnel indique une progression dans une session, pas nécessairement sur le même
+produit.
+\subsection{Cohortes limitées}
+Une seule journée observee ne permet pas de calculer une rétention J+1, J+7 ou J+30.
+\subsection{Valeur d'achat}
+La somme des prix est une mesure observee. Elle ne remplace pas les règles comptables
+de la vente réelle.
+\subsection{Machine Learning}
+Le modele dépend fortement de la période observee. Il peut avoir un rappel élevé avec
+beaucoup de faux positifs. Ses probabilités ne sont pas calibrées comme des probabilités
+financières ou clients certifiées.
+\subsection{Ressources locales}
+L'exécution sur Docker Desktop reste limitée par la RAM et le CPU disponibles.
+Spark utilise volontairement \texttt{local[2]} pour réduire l'usage des ressources.
+\bigskip\hrule\bigskip
+\section{Deux parcours d'execution}
+Le projet contient deux approches complémentaires.
+\subsection{Parcours manuel}
+Ce parcours lance directement les scripts :
+\begin{itemize}
+\item Kafka vers Bronze ;
+\item Bronze vers Silver ;
+\item Silver vers Gold ;
+\item analyses Partie 3 ;
+\item ML.
+\end{itemize}
+Il est utile pour comprendre et valider chaque étape séparément.
+\subsection{Parcours Airflow}
+Ce parcours execute le flux complet via le DAG \texttt{clickstream\_pipeline} :
+\begin{itemize}
+\item Bronze ;
+\item Silver ;
+\item Rejects ;
+\item Gold Hudi ;
+\item ML ;
+\item PostgreSQL.
+\end{itemize}
+Il est le parcours recommande pour une exécution répétable.
+Les deux parcours peuvent lire les mêmes données Bronze, à condition d'utiliser des
+chemins de sorties séparés ou de respecter les conditions de non écrasement.
+\bigskip\hrule\bigskip
+\section{Vocabulaire essentiel}
+\begin{center}\begin{longtable}{p{0.12\linewidth}|p{0.32\linewidth}}
+\toprule
+Terme & Explication simple\\
+\midrule
+Événement & une action utilisateur, par exemple view ou purchase\\
+Session & un ensemble d'actions partageant le même \texttt{user\_session}\\
+Topic & canal Kafka qui transporte les événements\\
+Partition & subdivision Kafka permettant le parallélisme\\
+Offset & position d'un message dans une partition Kafka\\
+Lag & nombre de messages restant a traiter\\
+Bronze & données brutes de collecte\\
+Silver & données nettoyees, dedoublonnees et validees\\
+Gold & agrégations prêtes pour l'analyse\\
+Reject & evenement invalide ou rejeté\\
+Hudi & format de table prenant en charge les mises a jour et commits\\
+COW & Copy-On-Write : chaque version remplace les fichiers concernés\\
+DAG & graphe de tâches planifié par Airflow\\
+T0 & premier point d'observation utilisé par le modèle\\
+Label & valeur que le ML essaie de prédire\\
+Train & données utilisées pour apprendre\\
+Test & données utilisées pour mesurer le modèle\\
+Feature & variable explicative du modèle\\
+Superset & outil de création de tableaux de bord\\
+\bottomrule
+\end{longtable}\end{center}
+\bigskip\hrule\bigskip
+\section{Séquence minimale pour comprendre le projet}
+Pour un lecteur découvrant le dépôt, la lecture est recommandée dans cet ordre :
+\begin{enumerate}
+\item lire ce rapport ;
+\item ouvrir \texttt{README.md} pour les chemins opérationnels ;
+\item ouvrir \texttt{docker-compose.yml} pour identifier les services ;
+\item ouvrir \texttt{producer\_flux.py} pour comprendre la source des données ;
+\item ouvrir \texttt{kafka\_to\_bronze\_streaming.py} pour comprendre Kafka vers HDFS ;
+\item ouvrir \texttt{bronze\_to\_silver.py} pour comprendre les règles de nettoyage ;
+\item ouvrir \texttt{silver\_to\_gold.py} pour comprendre les indicateurs ;
+\item ouvrir \texttt{gold\_core\_hudi.py} et \texttt{gold\_analytics\_hudi.py} ;
+\item ouvrir \texttt{ml\_purchase\_prediction.py} ;
+\item ouvrir \texttt{clickstream\_pipeline.py} ;
+\item ouvrir \texttt{pipeline\_utils.py} ;
+\item ouvrir \texttt{export\_gold\_to\_postgres.py} ;
+\item importer et consulter le dashboard Superset.
+\end{enumerate}
+Cette progression suit exactement les grandes zones du pipeline :
+\begin{lstlisting}
+Source -> Kafka -> Bronze -> Silver -> Gold -> ML -> PostgreSQL -> Superset
+\end{lstlisting}
+\bigskip\hrule\bigskip
+\section{Conclusion}
+Ce projet est une démonstration complète d'une architecture analytique Big Data
+appliquée au parcours client e-commerce.
+Sa valeur réside dans l'assemblage cohérent des technologies :
+\begin{itemize}
+\item Kafka collecte ;
+\item HDFS conserve ;
+\item Spark transforme ;
+\item Hudi versionne ;
+\item Airflow orchestre ;
+\item MLlib estime ;
+\item PostgreSQL structure ;
+\item Superset visualise.
+\end{itemize}
+Le projet ne doit pas être compris comme une simple série de scripts indépendants.
+Il s'agit d'une chaîne de traitement dans laquelle chaque sortie devient l'entrée
+de la zone suivante, avec des controles de validité, des versions de données et des
+mécanismes de relance.
+
+\end{document}

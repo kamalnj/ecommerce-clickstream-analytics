@@ -14,7 +14,7 @@ Write-Host "=== Clickstream Analytics Setup ===" -ForegroundColor Cyan
 
 Invoke-Docker info --format "Docker engine ready"
 
-New-Item -ItemType Directory -Force airflow/logs | Out-Null
+New-Item -ItemType Directory -Force parts\partie4-orchestration\airflow\logs | Out-Null
 
 if (-not (Test-Path ".env")) {
 
@@ -65,7 +65,7 @@ Write-Host "[3/7] Building required images..." -ForegroundColor Cyan
 Invoke-Docker compose @compose --profile "*" build `
     producteur spark airflow-webserver
 
-Invoke-Docker build -t clickstream-superset:6.0.0 ./superset
+Invoke-Docker build -t clickstream-superset:6.0.0 .\parts\partie4-orchestration\superset
 
 Write-Host "[4/7] Starting Airflow..." -ForegroundColor Cyan
 
