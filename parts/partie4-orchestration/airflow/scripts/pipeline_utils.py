@@ -8,6 +8,45 @@ def run_command(args):
     subprocess.run(args, check=True)
 
 
+FAILURE_LOG = "/opt/airflow/logs/task_failures.jsonl"
+
+
+def notify_failure(context):
+    """on_failure_callback des DAGs : resume clair de l'echec dans les
+    logs de la tache, et une ligne JSON par echec dans FAILURE_LOG
+    (historique consultable meme apres nettoyage de l'interface)."""
+    import json
+    from datetime import datetime, timezone
+
+    task_instance = context.get("task_instance")
+    exception = context.get("exception")
+
+    record = {
+        "failed_at": datetime.now(timezone.utc).isoformat(),
+        "dag_id": getattr(task_instance, "dag_id", None),
+        "task_id": getattr(task_instance, "task_id", None),
+        "run_id": context.get("run_id"),
+        "try_number": getattr(task_instance, "try_number", None),
+        "process_date": (context.get("params") or {}).get("process_date"),
+        "error": repr(exception) if exception else None,
+        "log_url": getattr(task_instance, "log_url", None),
+    }
+
+    print("=" * 60, flush=True)
+    print("TASK FAILURE", flush=True)
+
+    for key, value in record.items():
+        print(f"  {key}: {value}", flush=True)
+
+    print("=" * 60, flush=True)
+
+    try:
+        with open(FAILURE_LOG, "a", encoding="utf-8") as log:
+            log.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        print(f"Unable to write failure log: {exc}", flush=True)
+
+
 def check_environment():
     run_command(["docker", "info"])
     run_command([
@@ -81,26 +120,160 @@ def produce_events(limit=1000):
 
     print("Kafka production successful", flush=True)
 
+# Consommateur Kafka -> Bronze : Spark Structured Streaming
+# (parts/partie2-ingestion/jobs/kafka_to_bronze_streaming.py).
+CONSUMER_CONTAINER = "consumer-hdfs"
+CONSUMER_TOPIC = "evenements_web"
+CONSUMER_CHECKPOINT = "/checkpoints/bronze/evenements_web"
+
+
+def consumer_command():
+    """Lance le consommateur comme run_spark_job : le code est lu via
+    --volumes-from (chemins du conteneur Airflow), et non via un bind
+    mount relatif de docker compose, qui serait resolu sur l'hote."""
+    return [
+        "docker", "run", "-d", "--rm",
+        "--name", CONSUMER_CONTAINER,
+        "--label", "project=clickstream-airflow",
+        "--network", PROJECT_NAME + "_default",
+        "--volumes-from",
+        PROJECT_NAME + "-airflow-scheduler-1:ro",
+        "-e", "HADOOP_CONF_DIR=/project/infrastructure/hadoop/config",
+        "-e", "HADOOP_USER_NAME=hadoop",
+        "clickstream-spark:3.5.1",
+        "spark-submit",
+        "--master", "local[2]",
+        "--driver-memory", "2g",
+        "--packages",
+        "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1",
+        "/project/parts/partie2-ingestion/jobs/kafka_to_bronze_streaming.py",
+        "--bootstrap-servers", "kafka:19092",
+        "--topic", CONSUMER_TOPIC,
+        "--group-id", "hdfs-bronze-consumer",
+        "--bronze-base-path",
+        "hdfs://namenode:9000/bronze/evenements_web",
+        "--checkpoint-path",
+        "hdfs://namenode:9000" + CONSUMER_CHECKPOINT,
+        "--starting-offsets", "earliest"
+    ]
+
+
+def consumer_exists():
+    result = subprocess.run(
+        ["docker", "inspect", CONSUMER_CONTAINER],
+        capture_output=True, text=True, timeout=30
+    )
+
+    return result.returncode == 0
+
+
 def start_consumer():
-    run_command([
-        "docker", "compose",
-        "-p", PROJECT_NAME,
-        "-f", "/project/docker-compose.yml",
-        "--profile", "consumer",
-        "up", "-d", "--no-deps", "--no-build",
-        "consumer-hdfs"
-    ])
+    # Un consommateur deja present (lance a la main avec docker compose)
+    # partagerait le meme checkpoint : on l'arrete proprement d'abord.
+    if consumer_exists():
+        print("Existing consumer found. Stopping it first.", flush=True)
+        stop_consumer()
+
+    run_command(consumer_command())
 
     print("Consumer started", flush=True)
 
 
 def stop_consumer():
+    if not consumer_exists():
+        print("Consumer already stopped", flush=True)
+        return
+
+    subprocess.run(
+        ["docker", "logs", "--tail", "50", CONSUMER_CONTAINER],
+        timeout=30
+    )
+
     run_command([
         "docker", "stop", "--time", "180",
-        "consumer-hdfs"
+        CONSUMER_CONTAINER
     ])
 
+    # Sans effet si le conteneur a ete lance avec --rm.
+    subprocess.run(
+        ["docker", "rm", "-f", CONSUMER_CONTAINER],
+        capture_output=True, text=True, timeout=30
+    )
+
     print("Consumer stopped", flush=True)
+
+
+def latest_checkpoint_batch(directory):
+    """Numero du dernier micro-lot present dans un dossier du checkpoint
+    Spark (offsets/ ou commits/), ou None s'il n'y en a aucun."""
+    if not hdfs_exists(directory):
+        return None
+
+    listing = subprocess.check_output([
+        "docker", "exec", "namenode",
+        "hdfs", "dfs", "-ls", directory
+    ], text=True, timeout=30)
+
+    batches = [
+        int(name)
+        for name in (
+            line.split()[-1].rsplit("/", 1)[-1]
+            for line in listing.splitlines()
+            if line.strip() and not line.startswith("Found")
+        )
+        if name.isdigit()
+    ]
+
+    return max(batches) if batches else None
+
+
+def parse_checkpoint_offsets(content, topic=CONSUMER_TOPIC):
+    """Fichier offsets/N d'un checkpoint Spark :
+    ligne 1 'v1', ligne 2 metadonnees, puis un JSON par source,
+    par exemple {"evenements_web": {"0": 120, "1": 98, "2": 101}}."""
+    import json
+
+    lines = [line for line in content.splitlines() if line.strip()]
+
+    for line in lines[2:]:
+        data = json.loads(line)
+
+        if isinstance(data, dict) and topic in data:
+            return {
+                str(partition): int(offset)
+                for partition, offset in data[topic].items()
+            }
+
+    raise RuntimeError("Topic missing from Spark checkpoint offsets")
+
+
+def get_consumer_committed_offsets():
+    """Offsets Kafka deja ecrits dans Bronze par le consommateur Spark.
+
+    Spark Structured Streaming ne committe pas les offsets dans le
+    groupe Kafka : il les garde dans son checkpoint. Un micro-lot N est
+    termine quand commits/N existe ; offsets/N contient alors la
+    position atteinte dans chaque partition."""
+    batch = latest_checkpoint_batch(CONSUMER_CHECKPOINT + "/commits")
+
+    if batch is None:
+        return {}
+
+    content = subprocess.check_output([
+        "docker", "exec", "namenode",
+        "hdfs", "dfs", "-cat",
+        f"{CONSUMER_CHECKPOINT}/offsets/{batch}"
+    ], text=True, timeout=30)
+
+    return parse_checkpoint_offsets(content)
+
+
+def compute_consumer_lag(end_offsets, committed):
+    return {
+        partition: end - committed.get(partition, 0)
+        for partition, end in end_offsets.items()
+    }
+
 
 def wait_kafka_lag(timeout=600):
     import time
@@ -108,40 +281,24 @@ def wait_kafka_lag(timeout=600):
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
+        end_offsets = get_kafka_offsets()
+        committed = get_consumer_committed_offsets()
+        lags = compute_consumer_lag(end_offsets, committed)
 
-        result = subprocess.run([
-            "docker", "exec", "kafka",
-            "/opt/kafka/bin/kafka-consumer-groups.sh",
-            "--bootstrap-server", "kafka:19092",
-            "--group", "hdfs-bronze-consumer",
-            "--describe"
-        ], capture_output=True, text=True, timeout=30)
+        total_lag = sum(lags.values())
 
-        print(result.stdout, flush=True)
+        print(f"Consumer offsets: {committed}", flush=True)
+        print(f"Total Kafka LAG: {total_lag}", flush=True)
 
-        if result.returncode == 0:
-            lags = {}
+        if any(lag < 0 for lag in lags.values()):
+            raise RuntimeError(
+                "Spark checkpoint is ahead of Kafka. "
+                "Topic was probably reset: manual check required."
+            )
 
-            for line in result.stdout.splitlines():
-                parts = line.split()
-
-                if (
-                    len(parts) >= 6
-                    and parts[0] == "hdfs-bronze-consumer"
-                    and parts[1] == "evenements_web"
-                    and parts[2].isdigit()
-                    and parts[5].isdigit()
-                ):
-                    lags[int(parts[2])] = int(parts[5])
-
-            if set(lags) == {0, 1, 2}:
-                total_lag = sum(lags.values())
-
-                print(f"Total Kafka LAG: {total_lag}", flush=True)
-
-                if total_lag == 0:
-                    print("Kafka ingestion completed", flush=True)
-                    return
+        if total_lag == 0:
+            print("Kafka ingestion completed", flush=True)
+            return
 
         time.sleep(5)
 

@@ -89,10 +89,15 @@ docker compose --profile consumer up -d consumer-hdfs
 docker compose logs -f consumer-hdfs
 ```
 
-Suivre le lag (attendre `0`) :
+Suivre le lag (attendre que les offsets du dernier micro-lot egalent la fin du topic) :
 
 ```powershell
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe
+# Dernier micro-lot termine par Spark (plus grand numero) :
+docker exec namenode hdfs dfs -ls /checkpoints/bronze/evenements_web/commits
+# Offsets atteints par ce micro-lot (remplacer N) :
+docker exec namenode hdfs dfs -cat /checkpoints/bronze/evenements_web/offsets/N
+# Fin du topic, a comparer partition par partition :
+docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic evenements_web --time -1
 ```
 
 Vérifier les données brutes :
@@ -222,7 +227,7 @@ Renseigner le mot de passe de connexion :
 saisir `ANALYTICS_DB_PASSWORD` (depuis `.env`) → **Test Connection** → Save.
 
 **Voir les graphiques** : http://localhost:8088 → **Dashboards → E-commerce Clickstream Analytics**
-→ filtre **`Ingestion Date`** = date du lot.
+→ filtre **`Ingestion Date`** = lot le plus recent par defaut (modifiable).
 
 ---
 

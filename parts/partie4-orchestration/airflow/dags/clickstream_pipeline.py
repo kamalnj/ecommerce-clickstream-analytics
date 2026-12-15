@@ -15,8 +15,12 @@ import pipeline_utils as pipeline
 default_args = {
     "owner": "airflow",
     "depends_on_past": False,
+    # Les traitements Spark refusent une sortie partielle : un nouvel
+    # essai automatique echouerait aussi. Seuls les controles et
+    # l'export (transactionnel, rejouable) ont des retries.
     "retries": 0,
     "retry_delay": timedelta(minutes=2),
+    "on_failure_callback": pipeline.notify_failure,
 }
 
 
@@ -130,7 +134,9 @@ with DAG(
         "export_gold_to_postgres",
         pipeline.run_gold_export,
         35,
-        retries=0
+        # Export transactionnel (staging + DELETE/INSERT par date) :
+        # le rejouer ne cree pas de doublons.
+        retries=1
     )
 
     (

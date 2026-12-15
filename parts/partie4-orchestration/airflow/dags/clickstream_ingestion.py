@@ -29,7 +29,8 @@ with DAG(
     default_args={
         "owner": "airflow",
         "depends_on_past": False,
-        "retries": 0
+        "retries": 0,
+        "on_failure_callback": pipeline.notify_failure
     },
     params={
         "limit": Param(
