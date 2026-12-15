@@ -111,7 +111,7 @@ def main():
     parser.add_argument(
         "--input",
         required=True,
-        help="Chemin Parquet de la couche Silver (ex: test_harmonized ou partition date)"
+        help="Chemin de la table Apache Hudi Silver (ex: /silver/airflow/date=YYYY-MM-DD)"
     )
     parser.add_argument(
         "--output-dir",
@@ -134,7 +134,7 @@ def main():
 
     try:
         print(f"Lecture des données Silver depuis : {args.input}", flush=True)
-        silver_df = spark.read.parquet(args.input)
+        silver_df = spark.read.format("hudi").load(args.input)
         write_gold_tables_hudi(silver_df, args.output_dir)
     finally:
         spark.stop()

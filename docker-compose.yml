@@ -1,7 +1,40 @@
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  image: clickstream-airflow:2.10.5
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Missing Airflow DB password}@airflow-postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__PARALLELISM: "2"
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:?Missing Airflow secret key}"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    PROJECT_DIR: /project
+    HOST_PROJECT_DIR: "${PWD}"
+    ANALYTICS_DB_PASSWORD: "${ANALYTICS_DB_PASSWORD:-}"
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/scripts:/opt/airflow/scripts:ro
+    - ./:/project:ro
+    - /var/run/docker.sock:/var/run/docker.sock
+  user: "50000:0"
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+
 services:
+
+  # ---------------------------------------------------------------------------
+  # Ingestion — Kafka
+  # ---------------------------------------------------------------------------
   kafka:
     image: apache/kafka:3.8.0
     container_name: kafka
+    restart: unless-stopped
     ports:
       - "9092:9092"
     environment:
@@ -68,9 +101,9 @@ services:
     restart: "no"
     command: ["--fichier", "/donnees/sample_200k.csv", "--mode", "rejeu", "--vitesse", "600", "--limite", "200000"]
 
-
-  
-  
+  # ---------------------------------------------------------------------------
+  # Data Lake — HDFS (zone Bronze)
+  # ---------------------------------------------------------------------------
   hdfs-permissions:
     image: apache/hadoop:3.5.0
     container_name: hdfs-permissions
@@ -136,12 +169,14 @@ services:
     command: ["/opt/hadoop/bin/hdfs", "datanode"]
     restart: unless-stopped
 
-
+  # ---------------------------------------------------------------------------
+  # Traitement — Spark
+  # ---------------------------------------------------------------------------
   spark:
     build:
       context: ./spark
       dockerfile: Dockerfile
-    image: local-pyspark:3.5.1
+    image: clickstream-spark:3.5.1
     profiles: ["spark"]
     working_dir: /app
     volumes:
@@ -151,11 +186,9 @@ services:
       HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
       HADOOP_USER_NAME: hadoop
 
+  # Consommateur Kafka -> HDFS Bronze (Spark Structured Streaming)
   consumer-hdfs:
-    build:
-      context: ./consumer
-      dockerfile: Dockerfile
-    image: consumer-hdfs
+    image: clickstream-spark:3.5.1
     container_name: consumer-hdfs
     profiles: ["consumer"]
     depends_on:
@@ -165,20 +198,139 @@ services:
         condition: service_healthy
       datanode:
         condition: service_started
+    volumes:
+      - ./spark:/project/spark:ro
+      - ./hadoop/config:/opt/hadoop/etc/hadoop:ro
     environment:
-      KAFKA_BOOTSTRAP: kafka:19092
-      KAFKA_TOPIC: evenements_web
-      KAFKA_GROUP_ID: hdfs-bronze-consumer
-      HDFS_URL: http://namenode:9870
-      HDFS_USER: hadoop
-      BATCH_SIZE: "1000"
-      BATCH_TIMEOUT: "10"
-      AUTO_OFFSET_RESET: earliest
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_USER_NAME: hadoop
+    command:
+      - spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 2g
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      - /project/spark/jobs/kafka_to_bronze_streaming.py
+      - --bootstrap-servers
+      - kafka:19092
+      - --topic
+      - evenements_web
+      - --group-id
+      - hdfs-bronze-consumer
+      - --bronze-base-path
+      - hdfs://namenode:9000/bronze/evenements_web
+      - --checkpoint-path
+      - hdfs://namenode:9000/checkpoints/bronze/evenements_web
+      - --starting-offsets
+      - earliest
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # Orchestration — Airflow
+  # ---------------------------------------------------------------------------
+  airflow-postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:?Missing Airflow DB password}"
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
 
+  airflow-init:
+    <<: *airflow-common
+    command: version
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Missing Airflow DB password}@airflow-postgres:5432/airflow
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: "${AIRFLOW_ADMIN_USERNAME:?Missing Airflow admin username}"
+      _AIRFLOW_WWW_USER_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:?Missing Airflow admin password}"
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Restitution — PostgreSQL analytique + Superset
+  # ---------------------------------------------------------------------------
+  analytics-postgres:
+    image: postgres:17
+    container_name: clickstream-analytics-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_ADMIN_PASSWORD:?Missing PostgreSQL password}"
+      POSTGRES_DB: postgres
+      SUPERSET_DB_PASSWORD: "${SUPERSET_DB_PASSWORD:?Missing Superset DB password}"
+      ANALYTICS_DB_PASSWORD: "${ANALYTICS_DB_PASSWORD:?Missing Analytics DB password}"
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - analytics-postgres-data:/var/lib/postgresql/data
+      - ./superset/init-db.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    image: clickstream-superset:6.0.0
+    container_name: clickstream-superset
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: "${SUPERSET_SECRET_KEY:?Missing secret key}"
+      SUPERSET_DB_PASSWORD: "${SUPERSET_DB_PASSWORD:?Missing Superset DB password}"
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - superset-home:/app/superset_home
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+    command:
+      - /app/.venv/bin/gunicorn
+      - --workers
+      - "2"
+      - --timeout
+      - "120"
+      - --bind
+      - "0.0.0.0:8088"
+      - "superset.app:create_app()"
+    restart: unless-stopped
 
 volumes:
   kafka-data:
   hdfs-namenode-data:
   hdfs-datanode-data:
+  airflow-postgres-data:
+  analytics-postgres-data:
+  superset-home:

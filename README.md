@@ -4,36 +4,46 @@ Projet de Big Data consacré à l'analyse du parcours client e-commerce à trave
 
 ## Architecture du projet
 
-Le projet s'appuie sur une architecture Médaillon : Bronze (données brutes), Silver (données nettoyées) et Gold (indicateurs analytiques).
+Le projet s'appuie sur une architecture Médaillon :
+
+- **Bronze** : ingestion et stockage des événements bruts dans HDFS.
+- **Silver** : nettoyage, déduplication, validation et préparation des données.
+- **Gold** : agrégation des données et construction des tables analytiques.
+- **Partie 3** : analyses avancées, sessions, cohortes, Machine Learning et expérimentation Apache Hudi.
 
 ```text
-CSV -> Producteur Python -> Kafka -> Consommateur -> HDFS Bronze (JSONL)
-                                                       |
-                                                 Spark Silver
-                                                   /        \
-                                              Rejects      Silver (Parquet)
-                                                              |
-                       +--------------------------------------+--------------------+
-                       |                                      |                    |
-                 Gold Core Hudi                      Gold Analytics Hudi     MLlib v3
-                 4 tables partagées                  Sessions, cohortes      model, metrics,
-                                                                              predictions
-                       |                                      |                    |
-                       +-------------------------- HDFS --------------------------+
-                                               Consommation analytique
+Producteur Python
+       |
+       v
+     Kafka
+       |
+       v
+ HDFS Bronze (JSONL)
+       |
+       v
+ Spark - Silver
+       |
+       +----------------------+
+       |                     |
+       v                     v
+    Rejects             Silver (Hudi COW)
+                              |
+                              v
+                       Spark - Gold
+                              |
+            +-----------------+-----------------+
+            |                 |                 |
+            v                 v                 v
+      Daily metrics     Product metrics    Category metrics
+            |
+            +---------------- Conversion metrics
+
+Partie 3 - Analyses avancées :
+Silver --> Sessions --> Cohortes --> MLlib
+                    |
+                    +--> Parquet
+                    +--> Apache Hudi (expérimentation)
 ```
-
-Le prototype historique Parquet/Hudi sous `/partie3/` est distinct du pipeline collectif. L'orchestration Airflow/Superset est une étape d'intégration ; elle n'est pas fournie sur cette révision de `dev`.
-
-### Repères dans le dépôt
-
-| Partie | Emplacement principal |
-|---|---|
-| 1 — Kamal : producteur et Kafka | [`producer_flux.py`](producer_flux.py), [`docker-compose.yml`](docker-compose.yml) |
-| 2 — Anass : ingestion Bronze et Silver | [`consumer/`](consumer/), [`hadoop/`](hadoop/), [`bronze_to_silver.py`](spark/jobs/bronze_to_silver.py) |
-| Agrégations Gold communes | [`silver_to_gold.py`](spark/jobs/silver_to_gold.py), [`gold_core_hudi.py`](spark/jobs/gold_core_hudi.py) |
-| 3 — Akram : Spark SQL, Hudi, MLlib | [`spark/jobs/partie3_spark_mllib/`](spark/jobs/partie3_spark_mllib/) |
-| Pipeline collectif | [`run_pipeline.bat`](run_pipeline.bat), [`spark/Dockerfile`](spark/Dockerfile) |
 
 ## Environnement technique
 
@@ -52,7 +62,7 @@ Le prototype historique Parquet/Hudi sous `/partie3/` est distinct du pipeline c
 
 ### Pipeline principal Bronze → Silver → Gold
 
-Pour une nouvelle exécution complète, `run_pipeline.bat` rejoue le producteur, reconstruit Silver, écrit Gold Hudi et entraîne le modèle MLlib. Ne pas le relancer pour une simple démonstration sur des données déjà ingérées ; les sorties Silver existantes peuvent bloquer l'exécution et les artefacts ML peuvent être écrasés.
+Pour exécuter automatiquement le pipeline principal, lorsque les prérequis et les sorties sont disponibles :
 
 ```cmd
 .\run_pipeline.bat
@@ -156,7 +166,11 @@ docker compose down -v
 
 Cette partie consiste à ingérer les événements Kafka dans HDFS Bronze, puis à transformer et nettoyer les données avec Spark pour produire Silver et Rejects.
 
-## 1. Démarrer le consommateur Kafka → HDFS
+## 1. Démarrer le consommateur Kafka → HDFS (Spark Structured Streaming)
+
+L'ingestion continue Kafka → Bronze est assurée par le job Spark Structured
+Streaming [kafka_to_bronze_streaming.py](spark/jobs/kafka_to_bronze_streaming.py)
+(`readStream` Kafka → `writeStream` HDFS en `foreachBatch`).
 
 Activer le profil `consumer` :
 
@@ -170,7 +184,11 @@ Consulter les logs :
 docker compose logs -f consumer-hdfs
 ```
 
-Le consommateur lit les événements Kafka et les stocke dans HDFS Bronze.
+Le job Spark Structured Streaming lit en continu les événements Kafka et les
+stocke en JSONL dans HDFS Bronze (`/bronze/evenements_web/date=YYYY-MM-DD/`).
+Les offsets du consumer group ne sont validés qu'après l'écriture réussie du
+micro-lot dans HDFS ; le point de reprise est stocké dans le checkpoint HDFS
+(`/checkpoints/bronze/evenements_web`).
 
 ## 2. Suivre le Consumer Group Kafka
 
@@ -240,15 +258,15 @@ Rejects :
 docker exec namenode hdfs dfs -ls -R /rejects/evenements_web
 ```
 
-Les données Silver et Rejects sont enregistrées au format Parquet.
+Les données Silver sont enregistrées en table Apache Hudi (Copy-On-Write), les Rejets au format Parquet.
 
 ---
 
-# Agrégations communes — Traitement analytique Spark Gold (version Parquet historique)
+# Partie 2 complémentaire — Traitement analytique Spark Gold
 
 La couche Gold transforme les données Silver en tables analytiques destinées à la visualisation, à l'analyse du comportement utilisateur et au décisionnel.
 
-Cette version historique enregistre quatre tables Parquet partitionnées par `event_date`. Le pipeline collectif utilise ces mêmes constructeurs métier dans `gold_core_hudi.py`, avec une écriture Hudi COW et `insert_overwrite`.
+Les tables sont enregistrées au format Parquet et partitionnées par `event_date`.
 
 ## 1. Tables Gold générées
 
@@ -290,7 +308,7 @@ OK
 ## 3. Exécuter le pipeline Silver → Gold
 
 ```bash
-docker compose run --rm spark spark-submit --master "local[2]" /app/jobs/silver_to_gold.py --input "hdfs://namenode:9000/silver/evenements_web/date=YYYY-MM-DD" --output-dir "hdfs://namenode:9000/gold/evenements_web"
+docker compose run --rm spark spark-submit --master "local[2]" --packages org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0 /app/jobs/silver_to_gold.py --input "hdfs://namenode:9000/silver/evenements_web/date=YYYY-MM-DD" --output-dir "hdfs://namenode:9000/gold/evenements_web"
 ```
 
 Remplacer la date par la partition Silver réellement disponible.
@@ -317,26 +335,193 @@ Chaque table contient ses partitions `event_date=YYYY-MM-DD`.
 
 ---
 
-# Partie 3 — Spark SQL, Apache Hudi et MLlib
+# Partie 3 — Spark, analyses avancées et MLlib
 
-**Responsable : EL BARKAOUI Akram**
+Cette partie étend l'architecture analytique avec des transformations Spark supplémentaires, la reconstruction des sessions, l'analyse de cohortes, le Machine Learning et l'expérimentation Apache Hudi.
 
-**[Code, architecture, commandes et résultats de la partie 3](spark/jobs/partie3_spark_mllib/README.md)**
+Les traitements de cette partie utilisent des chemins de stockage isolés sous `/partie3/` afin de préserver les tables Gold principales.
 
-Le package [`spark/jobs/partie3_spark_mllib/`](spark/jobs/partie3_spark_mllib/) regroupe les analyses de sessions et de cohortes, le modèle de prédiction d'achat, le prototype individuel Parquet/Hudi, le test Upsert et les tests de la partie 3. Le pipeline collectif réutilise les agrégations métier communes de `silver_to_gold.py` et `gold_core_hudi.py`.
+## 1. Préparation de l'environnement
 
-| Fichier du package | Rôle |
-|---|---|
-| `gold_sessions_cohorts.py` | Sessions et cohortes, Gold Analytics Hudi COW |
-| `ml_purchase_prediction.py` | Modèle MLlib collectif v3.0-cfg10-brand |
-| `snapshot_analytics.py` | Prototype SQL et ML initial, sorties Parquet/Hudi |
-| `snapshot_verify.py` | Relecture et contrôles de cohérence du prototype |
-| `hudi_upsert_demo.py` | Validation de l'upsert sur une table isolée |
-| `tests/` | Tests de la partie 3 |
+Démarrer Docker Desktop et les services :
 
-Les anciens chemins des scripts et des tests restent utilisables par `run_pipeline.bat`, les imports existants et le notebook. Le code métier n'est pas dupliqué.
+```powershell
+docker compose up -d
+docker compose ps -a
+```
 
-Le pipeline collectif produit six tables Gold Hudi (quatre Core et deux Analytics) et trois artefacts ML (`model`, `metrics`, `predictions`). Le prototype individuel sous `/partie3/` reste séparé : sept tables Parquet/Hudi et modèle initial à cinq features. Le nettoyage Bronze → Silver relève de la partie 2 ; le nettoyage complémentaire historique du prototype est conservé pour reproduire les anciennes validations.
+Construire l'image Spark si nécessaire :
+
+```powershell
+docker compose build spark
+```
+
+Sur une installation neuve, exécuter le producteur et le consommateur
+(Spark Structured Streaming, qui réutilise l'image `clickstream-spark:3.5.1`)
+uniquement si les données n'ont pas déjà été ingérées.
+
+```powershell
+docker compose run --rm producteur
+docker compose --profile consumer up -d consumer-hdfs
+```
+
+Vérifier le Consumer Group :
+
+```powershell
+docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe
+```
+
+Vérifier les données disponibles :
+
+```powershell
+docker exec namenode hdfs dfs -ls -R /bronze/evenements_web
+docker exec namenode hdfs dfs -ls /silver/evenements_web
+```
+
+Réutiliser une partition Silver complète existante lorsque cela est possible.
+
+## 2. Exécuter les tests
+
+```powershell
+docker compose run --rm spark python -m unittest discover -s /app/tests -v
+```
+
+## 3. Exécuter les analyses avancées
+
+Définir le chemin Silver et le répertoire de sortie Parquet :
+
+```powershell
+$silver = 'hdfs://namenode:9000/silver/evenements_web/date=YYYY-MM-DD'
+$parquet = 'hdfs://namenode:9000/partie3/parquet-v1'
+```
+
+Lancer le traitement :
+
+```powershell
+docker compose run --rm spark spark-submit --master 'local[2]' /app/jobs/partie3_analytics.py --input $silver --output-root $parquet
+```
+
+## 4. Vérifier les résultats
+
+```powershell
+docker compose run --rm spark spark-submit --master 'local[2]' /app/jobs/partie3_verify.py --output-root $parquet
+```
+
+Afficher les fichiers HDFS :
+
+```powershell
+docker exec namenode hdfs dfs -ls -R /partie3/parquet-v1
+```
+
+## 5. Analyse des sessions et cohortes
+
+Les analyses complémentaires comprennent :
+
+- Reconstruction des sessions à partir des événements observés.
+- Agrégation des volumes et activités par session.
+- Identification de la première activité observée par utilisateur.
+- Calcul des cohortes.
+- Analyse de la rétention sur la période observée.
+
+La date de cohorte correspond à la première activité observée dans le dataset, et non nécessairement à la date réelle d'inscription du client.
+
+Un dataset limité à une seule date ne permet pas de mesurer la rétention J+1 et au-delà.
+
+## 6. Machine Learning avec Spark MLlib
+
+Le pipeline MLlib vise à prédire un achat ultérieur à partir des informations disponibles au début de la session.
+
+### Variables utilisées
+
+- Prix du produit.
+- Heure de l'événement.
+- Type d'événement initial (view ou cart).
+- Présence d'une catégorie.
+- Présence d'une marque.
+
+### Pipeline de Machine Learning
+
+- Préparation des données.
+- VectorAssembler.
+- StandardScaler.
+- LogisticRegression.
+- Séparation déterministe train/test par utilisateur.
+- Pondération des classes calculée uniquement sur le train.
+- Évaluation sur le test.
+
+### Métriques d'évaluation
+
+- Accuracy.
+- Precision.
+- Recall.
+- F1-score.
+- AUC-ROC.
+- AUC-PR.
+- Matrice de confusion.
+
+Le modèle est expérimental. Les sessions tronquées peuvent générer des faux négatifs et les probabilités issues de la pondération des classes ne sont pas nécessairement calibrées.
+
+## 7. Apache Hudi
+
+Apache Hudi est utilisé dans cette partie pour expérimenter la gestion de tables analytiques évolutives et les opérations d'upsert.
+
+Version utilisée : 0.15.0.
+
+Chemin HDFS expérimental :
+
+```text
+/partie3/hudi-v1
+```
+
+Lancement avec les paramètres Spark Hudi :
+
+```powershell
+$hudi = 'hdfs://namenode:9000/partie3/hudi-v1'
+
+$opts = @(
+  '--master','local[2]',
+  '--packages','org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0',
+  '--conf','spark.serializer=org.apache.spark.serializer.KryoSerializer',
+  '--conf','spark.sql.catalog.spark_catalog=org.apache.spark.sql.hudi.catalog.HoodieCatalog',
+  '--conf','spark.sql.extensions=org.apache.spark.sql.hudi.HoodieSparkSessionExtension',
+  '--conf','spark.kryo.registrator=org.apache.spark.HoodieSparkKryoRegistrar'
+)
+```
+
+Exécuter le pipeline Hudi :
+
+```powershell
+docker compose run --rm spark spark-submit @opts /app/jobs/partie3_analytics.py --input $silver --output-root $hudi --format hudi --skip-ml
+```
+
+Vérifier les tables :
+
+```powershell
+docker compose run --rm spark spark-submit @opts /app/jobs/partie3_verify.py --output-root $hudi --format hudi --skip-ml
+```
+
+Vérifier les métadonnées Hudi :
+
+```powershell
+docker exec namenode hdfs dfs -ls -R /partie3/hudi-v1/silver/events/.hoodie
+```
+
+Une racine existante peut provoquer une erreur de non-écrasement selon le script. Choisir une nouvelle version de sortie pour une nouvelle exécution.
+
+## 8. Schémas et règles complémentaires
+
+| Table / composant | Granularité | Description |
+|---|---|---|
+| `silver/events` | Événement | Données préparées et dédupliquées selon les règles du traitement Partie 3. |
+| `silver/sessions` | Utilisateur + session | Reconstruction des sessions, date du premier clic, durée, volumes, produits distincts et achats. |
+| `gold/daily_metrics` | Date | Agrégation journalière. |
+| `gold/conversion_metrics` | Date | Funnel chronologique. |
+| `gold/product_performance` | Date + produit | Performance des produits. |
+| `gold/category_performance` | Date + catégorie | Performance des catégories. |
+| `gold/cohort_metrics` | Cohorte + date d'activité | Activité et rétention. |
+| `ml/model` | Modèle | Pipeline de classification MLlib. |
+| `ml/metrics` | Évaluation | Indicateurs de performance du modèle. |
+| `ml/predictions` | Session | Prédictions et probabilités. |
 
 ---
 
@@ -375,10 +560,7 @@ Les chiffres du pipeline principal et ceux de la Partie 3 ne doivent pas être f
 /bronze/evenements_web/
 /silver/evenements_web/
 /rejects/evenements_web/
-/gold/evenements_web/       # Gold Parquet historique
-/gold/hudi/core/          # Gold Core collectif
-/gold/hudi/analytics/     # Gold Analytics collectif
-/gold/ml/                 # ML collectif
+/gold/evenements_web/
 ```
 
 ## Partie 3
@@ -408,7 +590,7 @@ Les tests unitaires couvrent les différentes étapes du traitement.
 |---|---|
 | Bronze → Silver | Tests de nettoyage, validation et transformation. |
 | Silver → Gold | Tests des agrégations, du funnel et des règles métier. |
-| Partie 3 | Tests des sessions, cohortes, préparation ML, anti-leakage et prototype ([package](spark/jobs/partie3_spark_mllib/tests/)). |
+| Partie 3 | Tests des analyses avancées et des fonctionnalités complémentaires. |
 
 Pour exécuter l'ensemble des tests disponibles :
 
@@ -463,7 +645,7 @@ HDFS Bronze
   v
 Apache Airflow
   |
-  +--> Spark Silver
+  +--> Spark Silver (Hudi)
   +--> Spark Rejects
   +--> Gold Core Hudi
   +--> Gold Analytics Hudi
@@ -510,9 +692,7 @@ superset/
   exports/
     clickstream_dashboard.zip
 
-docker-compose.airflow.yml
-docker-compose.spark.yml
-docker-compose.superset.yml
+docker-compose.yml
 ```
 
 Les scripts Spark Silver et Rejects separes permettent
@@ -777,12 +957,12 @@ PostgreSQL et Superset.
 Les secrets sont generes automatiquement lors de
 la premiere installation.
 
-Le fichier superset/.env.local existant est conserve.
+Le fichier .env existant a la racine est conserve.
 
-Le fichier superset/.env.example documente les huit
+Le fichier .env.example documente les huit
 variables necessaires.
 
-Ne jamais publier le fichier .env.local.
+Ne jamais publier le fichier .env.
 
 ### Interfaces locales
 

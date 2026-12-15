@@ -17,5 +17,5 @@ test-webhdfs.txt
 /airflow/Dockerfile.txt
 /airflow/dags/retry_test.py
 /spark/jobs/bronze_to_silver_debug.py
-/superset/.env.local
+/.env
 *.bak

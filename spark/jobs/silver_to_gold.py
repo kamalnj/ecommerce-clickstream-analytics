@@ -5,20 +5,6 @@ from pyspark.sql import functions as F
 
 
 # ---------------------------------------------------------------------------
-# Helper
-# ---------------------------------------------------------------------------
-
-def _safe_rate(numerator_col, denominator_col):
-    """Return (num / denom * 100) rounded to 2 decimals, or 0.0 when denom == 0."""
-    return F.round(
-        F.when(F.col(denominator_col) > 0,
-               F.col(numerator_col) / F.col(denominator_col) * 100.0)
-        .otherwise(0.0),
-        2,
-    )
-
-
-# ---------------------------------------------------------------------------
 # Public functions
 # ---------------------------------------------------------------------------
 
@@ -146,12 +132,12 @@ def build_category_performance(df):
 
 
 def build_conversion_metrics(df):
-    """Session-level funnel conversion rates per day.
+    """Session-level funnel conversion rates per day, built with Spark SQL.
 
     A session is identified by (event_date, user_session).
     Sessions where user_session IS NULL are ignored.
 
-    Chronological funnel enforced with successive joins:
+    Chronological funnel enforced with successive CTE joins:
         has_view     : session has at least one view
         has_cart     : session has a cart event AFTER the first view
         has_purchase : session has a purchase event AFTER the first valid cart
@@ -162,77 +148,68 @@ def build_conversion_metrics(df):
         sessions_with_purchases, view_to_cart_rate, cart_to_purchase_rate,
         view_to_purchase_rate
     """
-    # Ignore null sessions
-    df_valid = df.filter(F.col("user_session").isNotNull())
-
-    # Step 1 – per session: earliest view timestamp
-    df_first_view = (
-        df_valid.filter(F.col("event_type") == "view")
-        .groupBy("event_date", "user_session")
-        .agg(F.min("event_time").alias("first_view_ts"))
-    )
-
-    # All sessions (even those without any view) — needed for the base count
-    df_all_sessions = (
-        df_valid
-        .select("event_date", "user_session")
-        .dropDuplicates()
-        .join(df_first_view, on=["event_date", "user_session"], how="left")
-    )
-
-    # Step 2 – per session: earliest cart that is AFTER the first view
-    df_cart_after_view = (
-        df_valid.filter(F.col("event_type") == "cart")
-        .join(
-            df_first_view,
-            on=["event_date", "user_session"],
-            how="inner",
+    df.createOrReplaceTempView("click_events")
+    return df.sparkSession.sql(
+        """
+        WITH valid AS (
+            SELECT * FROM click_events WHERE user_session IS NOT NULL
+        ),
+        first_views AS (
+            SELECT event_date, user_session, MIN(event_time) AS first_view_ts
+            FROM valid WHERE event_type = 'view'
+            GROUP BY event_date, user_session
+        ),
+        all_sessions AS (
+            SELECT DISTINCT v.event_date, v.user_session, fv.first_view_ts
+            FROM valid v
+            LEFT JOIN first_views fv USING (event_date, user_session)
+        ),
+        cart_after_view AS (
+            SELECT e.event_date, e.user_session, MIN(e.event_time) AS first_valid_cart_ts
+            FROM valid e
+            JOIN first_views fv USING (event_date, user_session)
+            WHERE e.event_type = 'cart' AND e.event_time > fv.first_view_ts
+            GROUP BY e.event_date, e.user_session
+        ),
+        purchase_after_cart AS (
+            SELECT e.event_date, e.user_session, MIN(e.event_time) AS first_valid_purchase_ts
+            FROM valid e
+            JOIN cart_after_view c USING (event_date, user_session)
+            WHERE e.event_type = 'purchase' AND e.event_time > c.first_valid_cart_ts
+            GROUP BY e.event_date, e.user_session
+        ),
+        combined AS (
+            SELECT a.event_date,
+                   a.first_view_ts IS NOT NULL AS has_view,
+                   c.first_valid_cart_ts IS NOT NULL AS has_cart,
+                   p.first_valid_purchase_ts IS NOT NULL AS has_purchase
+            FROM all_sessions a
+            LEFT JOIN cart_after_view c USING (event_date, user_session)
+            LEFT JOIN purchase_after_cart p USING (event_date, user_session)
+        ),
+        agg AS (
+            SELECT event_date,
+                   CAST(SUM(CASE WHEN has_view THEN 1 ELSE 0 END) AS BIGINT) AS sessions_with_views,
+                   CAST(SUM(CASE WHEN has_cart THEN 1 ELSE 0 END) AS BIGINT) AS sessions_with_carts,
+                   CAST(SUM(CASE WHEN has_purchase THEN 1 ELSE 0 END) AS BIGINT) AS sessions_with_purchases
+            FROM combined
+            GROUP BY event_date
         )
-        .filter(F.col("event_time") > F.col("first_view_ts"))
-        .groupBy("event_date", "user_session")
-        .agg(F.min("event_time").alias("first_valid_cart_ts"))
-    )
-
-    # Step 3 – per session: earliest purchase that is AFTER the first valid cart
-    df_purchase_after_cart = (
-        df_valid.filter(F.col("event_type") == "purchase")
-        .join(
-            df_cart_after_view,
-            on=["event_date", "user_session"],
-            how="inner",
-        )
-        .filter(F.col("event_time") > F.col("first_valid_cart_ts"))
-        .groupBy("event_date", "user_session")
-        .agg(F.min("event_time").alias("first_valid_purchase_ts"))
-    )
-
-    # Combine everything
-    df_combined = (
-        df_all_sessions
-        .join(df_cart_after_view,    on=["event_date", "user_session"], how="left")
-        .join(df_purchase_after_cart, on=["event_date", "user_session"], how="left")
-        .withColumn("has_view",     F.col("first_view_ts").isNotNull())
-        .withColumn("has_cart",     F.col("first_valid_cart_ts").isNotNull())
-        .withColumn("has_purchase", F.col("first_valid_purchase_ts").isNotNull())
-    )
-
-    df_agg = (
-        df_combined.groupBy("event_date")
-        .agg(
-            F.sum(F.when(F.col("has_view"),     1).otherwise(0)).cast("long").alias("sessions_with_views"),
-            F.sum(F.when(F.col("has_cart"),     1).otherwise(0)).cast("long").alias("sessions_with_carts"),
-            F.sum(F.when(F.col("has_purchase"), 1).otherwise(0)).cast("long").alias("sessions_with_purchases"),
-        )
-    )
-
-    return (
-        df_agg
-        .withColumn("view_to_cart_rate",
-                    _safe_rate("sessions_with_carts",     "sessions_with_views"))
-        .withColumn("cart_to_purchase_rate",
-                    _safe_rate("sessions_with_purchases", "sessions_with_carts"))
-        .withColumn("view_to_purchase_rate",
-                    _safe_rate("sessions_with_purchases", "sessions_with_views"))
+        SELECT event_date,
+               sessions_with_views,
+               sessions_with_carts,
+               sessions_with_purchases,
+               ROUND(CASE WHEN sessions_with_views > 0
+                          THEN sessions_with_carts * 100.0 / sessions_with_views
+                          ELSE 0.0 END, 2) AS view_to_cart_rate,
+               ROUND(CASE WHEN sessions_with_carts > 0
+                          THEN sessions_with_purchases * 100.0 / sessions_with_carts
+                          ELSE 0.0 END, 2) AS cart_to_purchase_rate,
+               ROUND(CASE WHEN sessions_with_views > 0
+                          THEN sessions_with_purchases * 100.0 / sessions_with_views
+                          ELSE 0.0 END, 2) AS view_to_purchase_rate
+        FROM agg
+        """
     )
 
 
@@ -297,7 +274,7 @@ def write_gold_tables(df, output_base):
 def main():
     parser = argparse.ArgumentParser(description="Silver to Gold aggregation job")
     parser.add_argument("--input",      required=True,
-                        help="Path to Silver Parquet partition(s)")
+                        help="Path to Silver Hudi table (ex: /silver/airflow/date=YYYY-MM-DD)")
     parser.add_argument("--output-dir", required=True,
                         help="Base directory for Gold tables")
     args = parser.parse_args()
@@ -305,12 +282,15 @@ def main():
     spark = (
         SparkSession.builder
         .appName("SilverToGold")
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
         .config("spark.sql.session.timeZone", "UTC")
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
 
-    df = spark.read.parquet(args.input)
+    df = spark.read.format("hudi").load(args.input)
     write_gold_tables(df, args.output_dir)
     spark.stop()
 

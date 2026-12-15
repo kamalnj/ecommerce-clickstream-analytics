@@ -341,7 +341,7 @@ def hdfs_exists(path):
 def run_silver(process_date):
     paths = get_pipeline_paths(process_date)
 
-    if hdfs_exists(paths["silver"] + "/_SUCCESS"):
+    if hudi_table_completed(paths["silver"]):
         print("Silver already completed. Skipping.", flush=True)
         return
 
@@ -352,9 +352,9 @@ def run_silver(process_date):
         "--input", paths["bronze"],
         "--silver-output", paths["silver"],
         "--rejects-output", paths["rejects"]
-    ])
+    ], use_hudi=True)
 
-    if not hdfs_exists(paths["silver"] + "/_SUCCESS"):
+    if not hudi_table_completed(paths["silver"]):
         raise RuntimeError("Silver output validation failed")
 
 
@@ -381,8 +381,8 @@ def run_rejects(process_date):
 def run_gold_core(process_date):
     paths = get_pipeline_paths(process_date)
 
-    if not hdfs_exists(paths["silver"] + "/_SUCCESS"):
-        raise RuntimeError("Silver output is missing")
+    if not hudi_table_completed(paths["silver"]):
+        raise RuntimeError("Silver Hudi table is missing")
 
     if gold_core_completed(process_date):
         print("Gold Core already completed. Skipping.", flush=True)
@@ -407,8 +407,8 @@ def run_gold_core(process_date):
 def run_gold_analytics(process_date):
     paths = get_pipeline_paths(process_date)
 
-    if not hdfs_exists(paths["silver"] + "/_SUCCESS"):
-        raise RuntimeError("Silver output is missing")
+    if not hudi_table_completed(paths["silver"]):
+        raise RuntimeError("Silver Hudi table is missing")
 
     if gold_analytics_completed(process_date):
         print("Gold Analytics already completed. Skipping.", flush=True)
@@ -433,8 +433,8 @@ def run_gold_analytics(process_date):
 def run_ml_training(process_date):
     paths = get_pipeline_paths(process_date)
 
-    if not hdfs_exists(paths["silver"] + "/_SUCCESS"):
-        raise RuntimeError("Silver output is missing")
+    if not hudi_table_completed(paths["silver"]):
+        raise RuntimeError("Silver Hudi table is missing")
 
     if ml_completed(process_date):
         print("ML already completed. Skipping.", flush=True)
@@ -451,7 +451,8 @@ def run_ml_training(process_date):
             "--model-version", "v3.0-cfg10-brand",
             "--threshold", "0.075",
             "--top-n-brands", "50"
-        ]
+        ],
+        use_hudi=True
     )
 
     if not ml_completed(process_date):
@@ -483,10 +484,13 @@ def validate_bronze(process_date):
 def validate_silver_rejects(process_date):
     paths = get_pipeline_paths(process_date)
 
-    for key in ["silver", "rejects"]:
-        if not hdfs_exists(paths[key] + "/_SUCCESS"):
-            raise RuntimeError(f"Missing or incomplete {key} output")
+    if not hudi_table_completed(paths["silver"]):
+        raise RuntimeError("Missing or incomplete silver output")
 
+    if not hdfs_exists(paths["rejects"] + "/_SUCCESS"):
+        raise RuntimeError("Missing or incomplete rejects output")
+
+    for key in ["silver", "rejects"]:
         run_command([
             "docker", "exec", "namenode",
             "hdfs", "dfs", "-ls", paths[key]
