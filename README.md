@@ -186,17 +186,28 @@ docker compose logs -f consumer-hdfs
 
 Le job Spark Structured Streaming lit en continu les événements Kafka et les
 stocke en JSONL dans HDFS Bronze (`/bronze/evenements_web/date=YYYY-MM-DD/`).
-Les offsets du consumer group ne sont validés qu'après l'écriture réussie du
+Les offsets Kafka (checkpoint Spark) ne sont validés qu'après l'écriture réussie du
 micro-lot dans HDFS ; le point de reprise est stocké dans le checkpoint HDFS
 (`/checkpoints/bronze/evenements_web`).
 
-## 2. Suivre le Consumer Group Kafka
+## 2. Suivre le lag du consommateur Spark
 
 ```bash
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe
+# Dernier micro-lot termine par Spark (plus grand numero) :
+docker exec namenode hdfs dfs -ls /checkpoints/bronze/evenements_web/commits
+# Offsets atteints par ce micro-lot (remplacer N) :
+docker exec namenode hdfs dfs -cat /checkpoints/bronze/evenements_web/offsets/N
+# Fin du topic, a comparer partition par partition :
+docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic evenements_web --time -1
 ```
 
-Cette commande permet de vérifier les offsets, les partitions et le lag du consommateur.
+Ces commandes permettent de vérifier les offsets, les partitions et le lag du consommateur.
+
+Spark Structured Streaming ne committe pas ses offsets dans le groupe Kafka
+(`kafka-consumer-groups.sh` n'affiche donc pas de lag) : il les garde dans son
+checkpoint HDFS. Le lag est nul quand les offsets du dernier micro-lot sont egaux
+a la fin du topic. Le DAG `clickstream_ingestion` fait ce calcul automatiquement
+(`wait_kafka_lag` dans `airflow/scripts/pipeline_utils.py`).
 
 ## 3. Vérifier les données Bronze
 
@@ -365,10 +376,15 @@ docker compose run --rm producteur
 docker compose --profile consumer up -d consumer-hdfs
 ```
 
-Vérifier le Consumer Group :
+Vérifier le lag du consommateur (checkpoint Spark) :
 
 ```powershell
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe
+# Dernier micro-lot termine par Spark (plus grand numero) :
+docker exec namenode hdfs dfs -ls /checkpoints/bronze/evenements_web/commits
+# Offsets atteints par ce micro-lot (remplacer N) :
+docker exec namenode hdfs dfs -cat /checkpoints/bronze/evenements_web/offsets/N
+# Fin du topic, a comparer partition par partition :
+docker exec kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic evenements_web --time -1
 ```
 
 Vérifier les données disponibles :
@@ -818,6 +834,16 @@ Le dashboard contient six graphiques :
 
 Le filtre global `Ingestion Date` permet de choisir
 un seul lot et de mettre a jour les six graphiques.
+Par defaut, il selectionne le lot le plus recent.
+
+Conversion Rate = `SUM(sessions_with_purchases) / SUM(sessions_with_views)`
+sur le lot choisi (taux global, meme si le lot couvre plusieurs `event_date`).
+
+Suivi des echecs Airflow : chaque tache en echec appelle `notify_failure`,
+qui affiche un resume dans le log de la tache et ajoute une ligne JSON dans
+`airflow/logs/task_failures.jsonl`. Les traitements Spark n'ont pas de retry
+automatique (une sortie partielle bloque volontairement la relance) ;
+l'export PostgreSQL, transactionnel, a un retry.
 
 Le funnel utilise les sessions respectant les etapes
 View, Cart et Purchase.
