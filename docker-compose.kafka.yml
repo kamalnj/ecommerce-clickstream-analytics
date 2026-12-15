@@ -1,0 +1,3 @@
+services:
+  kafka:
+    restart: unless-stopped

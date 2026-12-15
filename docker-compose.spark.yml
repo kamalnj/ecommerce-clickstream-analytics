@@ -1,0 +1,3 @@
+services:
+  spark:
+    image: clickstream-spark:3.5.1
