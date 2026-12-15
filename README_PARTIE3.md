@@ -6,7 +6,7 @@ Complément proposé pour la branche `dev` du dépôt kamalnj/ecommerce-clickstr
 
 1. Démarrer Docker Desktop. `docker compose up -d` puis `docker compose ps -a`.
 2. `docker compose build spark`.
-3. Sur une installation neuve seulement, `docker compose run --rm producteur` et `docker compose --profile consumer up -d consumer-hdfs`. Attendre le lag 0 sur les trois partitions avec `docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe`. Ne pas rejouer si le topic contient déjà l'échantillon. Le consommateur confirme les offsets après écriture HDFS.
+3. Sur une installation neuve seulement, `docker compose run --rm producteur` et `docker compose --profile consumer up -d consumer-hdfs`. Attendre le lag 0 sur les trois partitions avec `docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group hdfs-bronze-consumer --describe`. Ne pas rejouer si le topic contient déjà l'échantillon. Le consommateur Kafka → Bronze est un job **Spark Structured Streaming** (`spark/jobs/kafka_to_bronze_streaming.py`) : les offsets ne sont validés qu'après l'écriture réussie du micro-lot dans HDFS.
 4. `docker exec namenode hdfs dfs -ls -R /bronze/evenements_web` puis `docker exec namenode hdfs dfs -ls /silver/evenements_web`. Réutiliser une partition Silver complète existante si disponible ; sinon exécuter le job Bronze-Silver du README principal avec un nouveau répertoire de sortie. La date d'ingestion est distincte de la date des clics (2019).
 5. Lancer les tests :
 

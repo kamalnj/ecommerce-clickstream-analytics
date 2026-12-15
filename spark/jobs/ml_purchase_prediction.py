@@ -371,6 +371,9 @@ def run_pipeline(
     """Exécute l'intégralité du pipeline ML et sauvegarde les artefacts."""
     spark = (
         SparkSession.builder.appName("ML-EarlyPurchasePrediction")
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", "8")
         .getOrCreate()
@@ -384,7 +387,7 @@ def run_pipeline(
 
     try:
         print(f"Chargement des événements depuis : {input_path}", flush=True)
-        silver_df = spark.read.parquet(input_path)
+        silver_df = spark.read.format("hudi").load(input_path)
 
         print("Construction des exemples d'apprentissage (cfg10 + brand)...", flush=True)
         examples = build_ml_examples(silver_df).cache()
@@ -432,7 +435,7 @@ def main():
     parser.add_argument(
         "--input",
         required=True,
-        help="Chemin HDFS/Parquet des événements Silver harmonisés",
+        help="Chemin de la table Apache Hudi Silver (événements nettoyés)",
     )
     parser.add_argument(
         "--output-root",

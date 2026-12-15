@@ -26,7 +26,7 @@ Producteur Python
        +----------------------+
        |                     |
        v                     v
-    Rejects             Silver (Parquet)
+    Rejects             Silver (Hudi COW)
                               |
                               v
                        Spark - Gold
@@ -166,7 +166,11 @@ docker compose down -v
 
 Cette partie consiste à ingérer les événements Kafka dans HDFS Bronze, puis à transformer et nettoyer les données avec Spark pour produire Silver et Rejects.
 
-## 1. Démarrer le consommateur Kafka → HDFS
+## 1. Démarrer le consommateur Kafka → HDFS (Spark Structured Streaming)
+
+L'ingestion continue Kafka → Bronze est assurée par le job Spark Structured
+Streaming [kafka_to_bronze_streaming.py](spark/jobs/kafka_to_bronze_streaming.py)
+(`readStream` Kafka → `writeStream` HDFS en `foreachBatch`).
 
 Activer le profil `consumer` :
 
@@ -180,7 +184,11 @@ Consulter les logs :
 docker compose logs -f consumer-hdfs
 ```
 
-Le consommateur lit les événements Kafka et les stocke dans HDFS Bronze.
+Le job Spark Structured Streaming lit en continu les événements Kafka et les
+stocke en JSONL dans HDFS Bronze (`/bronze/evenements_web/date=YYYY-MM-DD/`).
+Les offsets du consumer group ne sont validés qu'après l'écriture réussie du
+micro-lot dans HDFS ; le point de reprise est stocké dans le checkpoint HDFS
+(`/checkpoints/bronze/evenements_web`).
 
 ## 2. Suivre le Consumer Group Kafka
 
@@ -250,7 +258,7 @@ Rejects :
 docker exec namenode hdfs dfs -ls -R /rejects/evenements_web
 ```
 
-Les données Silver et Rejects sont enregistrées au format Parquet.
+Les données Silver sont enregistrées en table Apache Hudi (Copy-On-Write), les Rejets au format Parquet.
 
 ---
 
@@ -300,7 +308,7 @@ OK
 ## 3. Exécuter le pipeline Silver → Gold
 
 ```bash
-docker compose run --rm spark spark-submit --master "local[2]" /app/jobs/silver_to_gold.py --input "hdfs://namenode:9000/silver/evenements_web/date=YYYY-MM-DD" --output-dir "hdfs://namenode:9000/gold/evenements_web"
+docker compose run --rm spark spark-submit --master "local[2]" --packages org.apache.hudi:hudi-spark3.5-bundle_2.12:0.15.0 /app/jobs/silver_to_gold.py --input "hdfs://namenode:9000/silver/evenements_web/date=YYYY-MM-DD" --output-dir "hdfs://namenode:9000/gold/evenements_web"
 ```
 
 Remplacer la date par la partition Silver réellement disponible.
@@ -348,7 +356,9 @@ Construire l'image Spark si nécessaire :
 docker compose build spark
 ```
 
-Sur une installation neuve, exécuter le producteur et le consommateur uniquement si les données n'ont pas déjà été ingérées.
+Sur une installation neuve, exécuter le producteur et le consommateur
+(Spark Structured Streaming, qui réutilise l'image `clickstream-spark:3.5.1`)
+uniquement si les données n'ont pas déjà été ingérées.
 
 ```powershell
 docker compose run --rm producteur
@@ -635,7 +645,7 @@ HDFS Bronze
   v
 Apache Airflow
   |
-  +--> Spark Silver
+  +--> Spark Silver (Hudi)
   +--> Spark Rejects
   +--> Gold Core Hudi
   +--> Gold Analytics Hudi
@@ -682,9 +692,7 @@ superset/
   exports/
     clickstream_dashboard.zip
 
-docker-compose.airflow.yml
-docker-compose.spark.yml
-docker-compose.superset.yml
+docker-compose.yml
 ```
 
 Les scripts Spark Silver et Rejects separes permettent
@@ -949,12 +957,12 @@ PostgreSQL et Superset.
 Les secrets sont generes automatiquement lors de
 la premiere installation.
 
-Le fichier superset/.env.local existant est conserve.
+Le fichier .env existant a la racine est conserve.
 
-Le fichier superset/.env.example documente les huit
+Le fichier .env.example documente les huit
 variables necessaires.
 
-Ne jamais publier le fichier .env.local.
+Ne jamais publier le fichier .env.
 
 ### Interfaces locales
 

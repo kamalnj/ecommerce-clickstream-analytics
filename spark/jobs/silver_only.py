@@ -248,8 +248,30 @@ def deduplicate_business_events(df):
     return df_valid_updated.unionByName(df_invalid)
 
 
+def _get_silver_hudi_options(table_name="silver_events"):
+    """Options Apache Hudi Copy-On-Write pour la table Silver.
+
+    - Clé d'enregistrement : métadonnées Kafka (topic, partition, offset),
+      uniques par événement après déduplication.
+    - Partition : event_date (partitionnement Hive).
+    - precombine.field : updated_at, horodatage technique de l'ingestion.
+    """
+    return {
+        "hoodie.table.name": table_name,
+        "hoodie.datasource.write.table.type": "COPY_ON_WRITE",
+        "hoodie.datasource.write.operation": "insert_overwrite",
+        "hoodie.datasource.write.recordkey.field": "kafka_topic,kafka_partition,kafka_offset",
+        "hoodie.datasource.write.precombine.field": "updated_at",
+        "hoodie.datasource.write.partitionpath.field": "event_date",
+        "hoodie.datasource.write.hive_style_partitioning": "true",
+        "hoodie.upsert.shuffle.parallelism": "4",
+        "hoodie.insert.shuffle.parallelism": "4",
+        "hoodie.metadata.enable": "false",
+    }
+
+
 def write_outputs(df, silver_path, rejects_path):
-    """Ecrit uniquement les evenements valides dans Silver."""
+    """Ecrit les evenements valides dans Silver au format Apache Hudi COW."""
 
     silver_events = df.filter(
         F.col("rejection_reason") == ""
@@ -257,13 +279,15 @@ def write_outputs(df, silver_path, rejects_path):
         "corrupt_record",
         "rejection_reason",
         "event_time_raw"
+    ).withColumn(
+        "updated_at", F.current_timestamp()
     )
 
-    print("Ecriture Silver...", flush=True)
+    print("Ecriture Silver (Apache Hudi COW)...", flush=True)
 
-    silver_events.write.mode(
-        "errorifexists"
-    ).parquet(silver_path)
+    silver_events.write.format("hudi").options(
+        **_get_silver_hudi_options()
+    ).mode("append").save(silver_path)
 
     print("Ecriture Silver terminee.", flush=True)
 
@@ -292,6 +316,9 @@ def main():
     spark = (
         SparkSession.builder
         .appName("BronzeToSilver")
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
+        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.adaptive.enabled", "false")
         .config("spark.sql.shuffle.partitions", "8")

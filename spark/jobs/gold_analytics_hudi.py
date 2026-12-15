@@ -13,49 +13,36 @@ from pyspark.sql import functions as F
 
 
 def build_sessions_df(df):
-    """Agrège les événements Silver au grain session utilisateur.
+    """Agrège les événements Silver au grain session utilisateur via Spark SQL.
 
     Granularité : (user_id, user_session)
     Clé Hudi : session_key = concat(coalesce(user_id, 'anonymous'), '_', user_session)
     Partition : session_date = to_date(min(event_time))
     Règle de rebond : is_bounce = (total_events == 1)
     """
-    # Filtrer les sessions vides si présentes
-    valid_df = df.filter(F.col("user_session").isNotNull() & (F.trim(F.col("user_session")) != ""))
-
-    sessions = (
-        valid_df.groupBy("user_id", "user_session")
-        .agg(
-            F.min("event_time").alias("session_start"),
-            F.max("event_time").alias("session_end"),
-            F.count("*").cast("long").alias("total_events"),
-            F.countDistinct("product_id").cast("long").alias("unique_products"),
-            F.sum(F.when(F.col("event_type") == "view", 1).otherwise(0)).cast("long").alias("total_views"),
-            F.sum(F.when(F.col("event_type") == "cart", 1).otherwise(0)).cast("long").alias("total_carts"),
-            F.sum(F.when(F.col("event_type") == "purchase", 1).otherwise(0)).cast("long").alias("total_purchases"),
-            F.round(
-                F.coalesce(
-                    F.sum(F.when(F.col("event_type") == "purchase", F.col("price"))),
-                    F.lit(0.0),
-                ),
-                2,
-            ).alias("purchase_value"),
-        )
-        .withColumn("session_date", F.to_date(F.col("session_start")))
-        .withColumn(
-            "duration_seconds",
-            (F.unix_timestamp("session_end") - F.unix_timestamp("session_start")).cast("long"),
-        )
-        .withColumn("is_converted", F.col("total_purchases") > 0)
-        .withColumn("is_bounce", F.col("total_events") == 1)
-        .withColumn(
-            "session_key",
-            F.concat(
-                F.coalesce(F.col("user_id").cast("string"), F.lit("anonymous")),
-                F.lit("_"),
-                F.col("user_session"),
-            ),
-        )
+    df.createOrReplaceTempView("click_events")
+    sessions = df.sparkSession.sql(
+        """
+        SELECT
+            CONCAT(COALESCE(CAST(user_id AS STRING), 'anonymous'), '_', user_session) AS session_key,
+            user_session,
+            user_id,
+            TO_DATE(MIN(event_time)) AS session_date,
+            MIN(event_time) AS session_start,
+            MAX(event_time) AS session_end,
+            CAST(UNIX_TIMESTAMP(MAX(event_time)) - UNIX_TIMESTAMP(MIN(event_time)) AS BIGINT) AS duration_seconds,
+            CAST(COUNT(*) AS BIGINT) AS total_events,
+            CAST(COUNT(DISTINCT product_id) AS BIGINT) AS unique_products,
+            CAST(SUM(CASE WHEN event_type = 'view' THEN 1 ELSE 0 END) AS BIGINT) AS total_views,
+            CAST(SUM(CASE WHEN event_type = 'cart' THEN 1 ELSE 0 END) AS BIGINT) AS total_carts,
+            CAST(SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) AS BIGINT) AS total_purchases,
+            ROUND(SUM(CASE WHEN event_type = 'purchase' THEN price ELSE 0 END), 2) AS purchase_value,
+            SUM(CASE WHEN event_type = 'purchase' THEN 1 ELSE 0 END) > 0 AS is_converted,
+            COUNT(*) = 1 AS is_bounce
+        FROM click_events
+        WHERE user_session IS NOT NULL AND TRIM(user_session) <> ''
+        GROUP BY user_id, user_session
+        """
     )
 
     # Réorganisation claire des colonnes
@@ -80,7 +67,7 @@ def build_sessions_df(df):
 
 
 def build_cohorts_df(df):
-    """Construit les métriques de rétention de cohortes quotidiennes.
+    """Construit les métriques de rétention de cohortes quotidiennes via Spark SQL.
 
     Règles :
     - Exclut les utilisateurs anonymes (user_id IS NULL)
@@ -88,42 +75,42 @@ def build_cohorts_df(df):
     - day_number = datediff(event_date, cohort_date)
     - retention_rate = round(100.0 * active_users / cohort_size, 2)
     """
-    # Exclure les anonymes
-    known_users = df.filter(F.col("user_id").isNotNull())
-
-    # Date d'activité par user
-    user_activity = (
-        known_users.select("user_id", "event_date")
-        .distinct()
-    )
-
-    # Date de première activité (cohorte d'origine)
-    first_seen = (
-        user_activity.groupBy("user_id")
-        .agg(F.min("event_date").alias("cohort_date"))
-    )
-
-    # Taille initiale de chaque cohorte
-    cohort_sizes = (
-        first_seen.groupBy("cohort_date")
-        .agg(F.countDistinct("user_id").cast("long").alias("cohort_size"))
-    )
-
-    # Utilisateurs actifs par cohorte et par date
-    active_by_cohort_date = (
-        user_activity.join(first_seen, on="user_id", how="inner")
-        .groupBy("cohort_date", "event_date")
-        .agg(F.countDistinct("user_id").cast("long").alias("active_users"))
-    )
-
-    # Assemblage des métriques
-    cohorts = (
-        active_by_cohort_date.join(cohort_sizes, on="cohort_date", how="inner")
-        .withColumn("day_number", F.datediff(F.col("event_date"), F.col("cohort_date")).cast("integer"))
-        .withColumn(
-            "retention_rate",
-            F.round((F.col("active_users") / F.col("cohort_size")) * 100.0, 2),
+    df.createOrReplaceTempView("click_events")
+    cohorts = df.sparkSession.sql(
+        """
+        WITH activity AS (
+            SELECT DISTINCT user_id, event_date
+            FROM click_events
+            WHERE user_id IS NOT NULL
+        ),
+        first_seen AS (
+            SELECT user_id, MIN(event_date) AS cohort_date
+            FROM activity
+            GROUP BY user_id
+        ),
+        sizes AS (
+            SELECT cohort_date, CAST(COUNT(DISTINCT user_id) AS BIGINT) AS cohort_size
+            FROM first_seen
+            GROUP BY cohort_date
+        ),
+        active AS (
+            SELECT f.cohort_date,
+                   a.event_date,
+                   CAST(COUNT(DISTINCT a.user_id) AS BIGINT) AS active_users
+            FROM activity a
+            JOIN first_seen f USING (user_id)
+            GROUP BY f.cohort_date, a.event_date
         )
+        SELECT
+            a.cohort_date,
+            a.event_date,
+            CAST(DATEDIFF(a.event_date, a.cohort_date) AS INT) AS day_number,
+            s.cohort_size,
+            a.active_users,
+            ROUND(100.0 * a.active_users / s.cohort_size, 2) AS retention_rate
+        FROM active a
+        JOIN sizes s USING (cohort_date)
+        """
     )
 
     cols_order = [
@@ -188,7 +175,7 @@ def write_gold_analytics_tables(df, output_base):
 
 def main():
     parser = argparse.ArgumentParser(description="Silver to Gold Analytics - Sessions & Cohortes Hudi")
-    parser.add_argument("--input", required=True, help="Chemin Parquet de la couche Silver")
+    parser.add_argument("--input", required=True, help="Chemin de la table Apache Hudi Silver")
     parser.add_argument("--output-dir", required=True, help="Répertoire racine de destination pour Gold Analytics")
     args = parser.parse_args()
 
@@ -206,7 +193,7 @@ def main():
 
     try:
         print(f"Lecture Silver depuis : {args.input}", flush=True)
-        silver_df = spark.read.parquet(args.input)
+        silver_df = spark.read.format("hudi").load(args.input)
         write_gold_analytics_tables(silver_df, args.output_dir)
     finally:
         spark.stop()

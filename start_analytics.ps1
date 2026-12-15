@@ -16,7 +16,7 @@ Invoke-Docker info --format "Docker engine ready"
 
 New-Item -ItemType Directory -Force airflow/logs | Out-Null
 
-if (-not (Test-Path "superset/.env.local")) {
+if (-not (Test-Path ".env")) {
 
     function New-LocalSecret {
         $bytes = New-Object byte[] 32
@@ -39,7 +39,7 @@ if (-not (Test-Path "superset/.env.local")) {
         "AIRFLOW_WEBSERVER_SECRET_KEY=$(New-LocalSecret)"
         "AIRFLOW_ADMIN_USERNAME=admin"
         "AIRFLOW_ADMIN_PASSWORD=$(New-LocalSecret)"
-    ) | Set-Content "superset/.env.local" -Encoding ASCII
+    ) | Set-Content ".env" -Encoding ASCII
 
     Write-Host "Local configuration created." -ForegroundColor Green
 }
@@ -48,17 +48,12 @@ else {
 }
 
 $compose = @(
-    "--env-file", "superset/.env.local",
-    "-f", "docker-compose.yml",
-    "-f", "docker-compose.kafka.yml",
-    "-f", "docker-compose.airflow.yml",
-    "-f", "docker-compose.spark.yml",
-    "-f", "docker-compose.superset.yml"
+    "-f", "docker-compose.yml"
 )
 
 Write-Host "[1/7] Starting Kafka and HDFS..." -ForegroundColor Cyan
 
-Invoke-Docker compose -f docker-compose.yml -f docker-compose.kafka.yml up -d `
+Invoke-Docker compose up -d `
     kafka kafka-init namenode datanode
 
 Write-Host "[2/7] Validating Compose configuration..." -ForegroundColor Cyan
@@ -68,7 +63,7 @@ Invoke-Docker compose @compose config --quiet
 Write-Host "[3/7] Building required images..." -ForegroundColor Cyan
 
 Invoke-Docker compose @compose --profile "*" build `
-    producteur consumer-hdfs spark airflow-webserver
+    producteur spark airflow-webserver
 
 Invoke-Docker build -t clickstream-superset:6.0.0 ./superset
 
